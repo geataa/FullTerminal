@@ -215,7 +215,11 @@ void Ui::End() {
         if (m_in->clicked) m_in->px = m_in->py = -1.0f;   // basis bu tikla tuketildi
         m_in->clicked = false;
         m_in->dblClick = false;
+        m_in->rclicked = false;
+        m_in->mclicked = false;
+        m_in->wheelShift = false;
         m_in->wheel = 0;
+        m_in->hwheel = 0;
     }
     m_in = nullptr;
 }
@@ -246,6 +250,14 @@ bool Ui::Clicked(const D2D1_RECT_F& r) const {
 
 bool Ui::DblClicked(const D2D1_RECT_F& r) const {
     return m_in && m_in->dblClick && Hot(r) && PressIn(r);
+}
+
+bool Ui::RClicked(const D2D1_RECT_F& r) const {
+    return m_in && m_in->rclicked && Hot(r);
+}
+
+bool Ui::MClicked(const D2D1_RECT_F& r) const {
+    return m_in && m_in->mclicked && Hot(r);
 }
 
 // ---------------------------------------------------------------- buton ----

@@ -318,6 +318,7 @@
     #define WM_MBUTTONDOWN 0x0207
     #define WM_MBUTTONUP 0x0208
     #define WM_MOUSEWHEEL 0x020A
+    #define WM_MOUSEHWHEEL 0x020E
     #define WM_CAPTURECHANGED 0x0215
     #define WM_MOUSELEAVE 0x02A3
     #define WM_HOTKEY 0x0312

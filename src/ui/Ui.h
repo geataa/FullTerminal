@@ -33,7 +33,11 @@ struct UiInput {
     bool  down = false;
     bool  clicked = false;      // bu karede tamamlanan tik
     bool  dblClick = false;
+    bool  rclicked = false;
+    bool  mclicked = false;
+    bool  wheelShift = false;
     int   wheel = 0;
+    int   hwheel = 0;
     std::wstring chars;         // biriken WM_CHAR
     std::vector<UiKey> keys;    // biriken WM_KEYDOWN
 };
@@ -50,6 +54,8 @@ public:
     bool PressIn(const D2D1_RECT_F& r) const;   // basis bu dikdortgende mi basladi
     bool Clicked(const D2D1_RECT_F& r) const;   // Hot + tik + basis ayni yerde
     bool DblClicked(const D2D1_RECT_F& r) const; // Hot + cift tik + basis ayni yerde
+    bool RClicked(const D2D1_RECT_F& r) const;
+    bool MClicked(const D2D1_RECT_F& r) const;
 
     bool Button(int id, const D2D1_RECT_F& r, const std::wstring& label,
                 bool primary = false, bool danger = false, bool enabled = true);

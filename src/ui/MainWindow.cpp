@@ -864,7 +864,10 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;   // baslik cubugunda asla yapistirma
         }
-        if (m_view == View::Terminal) PasteClipboard();
+        if (m_view == View::Terminal) {
+            if (Active() && Active()->IsDatabase()) return 0;
+            PasteClipboard();
+        }
         return 0;
     }
 
@@ -878,6 +881,17 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             SendMouseReport(btn, false, false, col, row);
             ReleaseCapture();
             return 0;
+        }
+        if (msg == WM_MBUTTONUP && !DrawerUp()) {
+            const int mx = GET_X_LPARAM(lp);
+            const int my = GET_Y_LPARAM(lp);
+            if ((m_view == View::Terminal && HitRect(m_lay.term, mx, my) && Active() && Active()->IsDatabase()) ||
+                (m_view == View::Databases && HitRect(m_lay.main, mx, my))) {
+                m_in.mx = (float)mx; m_in.my = (float)my;
+                m_in.mclicked = true;
+                m_dirty = true;
+                return 0;
+            }
         }
         if (msg == WM_RBUTTONUP && !DrawerUp()) {
             const int mx = GET_X_LPARAM(lp);
@@ -893,12 +907,23 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             if (m_view == View::Terminal && HitRect(m_lay.term, mx, my)) {
-                if (Active() && Active()->IsDatabase()) return 0;
+                if (Active() && Active()->IsDatabase()) {
+                    m_in.mx = (float)mx; m_in.my = (float)my;
+                    m_in.rclicked = true;
+                    m_dirty = true;
+                    return 0;
+                }
                 if (auto* tab = Active(); tab && tab->IsSftp()) {
                     ShowSftpContextMenu(pt, mx, my);
                 } else {
                     ShowTerminalContextMenu(pt);
                 }
+                return 0;
+            }
+            if (m_view == View::Databases && HitRect(m_lay.main, mx, my)) {
+                m_in.mx = (float)mx; m_in.my = (float)my;
+                m_in.rclicked = true;
+                m_dirty = true;
                 return 0;
             }
             if (m_view == View::Sftp && HitRect(m_lay.main, mx, my)) {
@@ -928,7 +953,9 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (m_view == View::Terminal && !HitRect(m_lay.side, pt.x, pt.y)) {
             if (auto* tab = Active(); tab && tab->IsDatabase()) {
-                m_in.wheel += delta / WHEEL_DELTA; m_dirty=true;
+                m_in.wheel += delta / WHEEL_DELTA;
+                m_in.wheelShift = m_in.wheelShift || shift;
+                m_dirty = true;
             } else if (auto* tab = Active(); tab && tab->IsSftp()) {
                 const float mid = std::floor((m_lay.term.left + m_lay.term.right) * 0.5f);
                 const float step = (float)delta * 50.0f / (float)WHEEL_DELTA * m_lay.scale;
@@ -972,6 +999,16 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         m_dirty = true;
         return 0;
+    }
+
+    case WM_MOUSEHWHEEL: {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if (delta != 0 && !DrawerUp() && m_view == View::Terminal && Active() && Active()->IsDatabase()) {
+            m_in.hwheel += (delta > 0) ? 1 : -1;
+            m_dirty = true;
+            return 0;
+        }
+        break;
     }
 
     case WM_ERASEBKGND: return 1;

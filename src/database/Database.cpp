@@ -195,7 +195,13 @@ bool Session::Poll() {
         } else if(r.action==Action::Edit&&error.empty()) {d->editing=false;d->inserting=false;LoadTable(d->id);}
         else if(r.action==Action::Query || !error.empty()) {
             if(!error.empty()&&result.sets.empty())result.sets=std::move(d->result.sets);
-            d->result=std::move(result);d->resultIndex=0;d->scrollRow=0;d->selectedRow=-1;
+            const bool keepRow = d->tableView && error.empty() && !result.sets.empty() &&
+                d->selectedRow >= 0 && d->selectedRow < (int)result.sets[0].rows.size();
+            const int prevRow = d->selectedRow;
+            const int prevScroll = d->scrollRow;
+            d->result=std::move(result);d->resultIndex=0;
+            d->scrollRow = d->tableView ? prevScroll : 0;
+            d->selectedRow = keepRow ? prevRow : -1;
         }
     }
     return true;

@@ -114,6 +114,19 @@ struct Document {
     std::vector<bool> include;
     bool editing = false, inserting = false;
     int editScroll = 0;
+
+    // AAA UI layout, column sizing, inline cell edit & inspector state
+    std::vector<float> colWidths;
+    std::wstring colWidthsSig;
+    float scrollX = 0.0f;
+    bool inlineEditing = false;
+    int inlineRow = -1, inlineCol = -1;
+    std::wstring inlineText;
+    bool inlineNull = false;
+    bool inlineJustOpened = false;
+    bool inspecting = false;
+    int inspectRow = -1, inspectCol = -1;
+    int inspectScroll = 0;
 };
 
 class Session {
@@ -150,6 +163,9 @@ public:
     uint64_t active = 0;
     int explorerScroll = 0, subScroll = 0;
     std::wstring search;
+    float explorerWidth = 236.0f;
+    bool explorerCollapsed = false;
+    float sqlEditorRatio = 0.38f;
 private:
     void Work();
     Profile m_profile;
