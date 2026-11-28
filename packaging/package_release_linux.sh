@@ -26,14 +26,15 @@ cp -f "${ROOT_DIR}/build/${DEB_NAME}" "${OUT_DIR}/${DEB_NAME}"
 cp -f "${ROOT_DIR}/build/fullterminal" "${OUT_DIR}/fullterminal"
 chmod 755 "${OUT_DIR}/fullterminal" "${OUT_DIR}/${APPIMAGE_NAME}"
 
-# 3. Generate SHA256SUMS.txt matching Windows release conventions
+# 3. Generate SHA256SUMS-linux.txt and SHA256SUMS.txt
 (
     cd "${OUT_DIR}"
     sha256sum \
         "${DEB_NAME}" \
         "${APPIMAGE_NAME}" \
         "${TARBALL_NAME}" \
-        "fullterminal" > SHA256SUMS.txt
+        "fullterminal" > SHA256SUMS-linux.txt
+    cp -f SHA256SUMS-linux.txt SHA256SUMS.txt
 )
 
 echo "=========================================================="

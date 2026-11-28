@@ -214,6 +214,8 @@ private:
     std::vector<ClipRect> m_clipStack;
     // DrawRecording sirasindaki etkin donusum (kirpma dikdortgenleri icin)
     float m_xfScale = 1.0f, m_xfX = 0.0f, m_xfY = 0.0f;
+    bool m_retainFrame = false;
+    std::vector<uint32_t> m_readbackBuf;
 
     bool InitOpenGL(HWND hwnd, std::wstring* err);
     bool InitFreeType(std::wstring* err);

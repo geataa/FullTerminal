@@ -4,8 +4,16 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VENDOR_DIR="${ROOT_DIR}/vendor/native"
-WORK_DIR="${ROOT_DIR}/build/native-work-linux"
-TOOLS_DIR="${ROOT_DIR}/build/native-tools-linux"
+case "${ROOT_DIR}" in
+    /mnt/*)
+        WORK_DIR="${FT_NATIVE_WORK_DIR:-/tmp/ft-native-work-linux}"
+        TOOLS_DIR="${FT_NATIVE_TOOLS_DIR:-/tmp/ft-native-tools-linux}"
+        ;;
+    *)
+        WORK_DIR="${FT_NATIVE_WORK_DIR:-${ROOT_DIR}/build/native-work-linux}"
+        TOOLS_DIR="${FT_NATIVE_TOOLS_DIR:-${ROOT_DIR}/build/native-tools-linux}"
+        ;;
+esac
 PREFIX="${ROOT_DIR}/build/native-installed/x64-linux-static"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 

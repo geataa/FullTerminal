@@ -3,6 +3,9 @@
 #include "core/I18n.h"
 
 #include "core/Platform.h"
+#if defined(_WIN32)
+#include <shlwapi.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <sstream>

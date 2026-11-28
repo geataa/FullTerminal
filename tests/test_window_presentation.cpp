@@ -26,6 +26,9 @@ class WindowPresentationTest {
         return pixel;
 #else
         assert(x >= 0 && y >= 0 && x < (int)renderer.Width() && y < (int)renderer.Height());
+        if (renderer.m_readbackBuf.size() == (size_t)renderer.Width() * renderer.Height()) {
+            return renderer.m_readbackBuf[(size_t)(renderer.Height() - 1 - y) * renderer.Width() + (size_t)x];
+        }
         uint32_t pixel = 0;
         glReadPixels(x, (int)renderer.Height() - 1 - y, 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &pixel);
         return pixel;
@@ -127,6 +130,18 @@ class WindowPresentationTest {
         const int x1 = std::min((int)renderer.Width(), (int)area.right);
         const int y1 = std::min((int)renderer.Height(), (int)area.bottom);
         if (x1 <= x0 || y1 <= y0) return false;
+        const bool useBuf = renderer.m_readbackBuf.size() == (size_t)renderer.Width() * renderer.Height();
+        if (useBuf) {
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    const uint32_t px = renderer.m_readbackBuf[(size_t)(renderer.Height() - 1 - y) * renderer.Width() + (size_t)x];
+                    int delta = 0;
+                    for (int shift : {0,8,16}) delta += std::abs((int)((px>>shift)&255)-(int)((rgb>>shift)&255));
+                    if (delta < 25) return true;
+                }
+            }
+            return false;
+        }
         const int w = x1 - x0, h = y1 - y0;
         std::vector<uint32_t> pixels((size_t)w * h, 0);
         glReadPixels(x0, (int)renderer.Height() - y1, w, h, GL_BGRA, GL_UNSIGNED_BYTE, pixels.data());
@@ -733,6 +748,9 @@ public:
             WS_OVERLAPPEDWINDOW, 100, 100, 960, 640, nullptr, nullptr, w.m_inst, &w));
         w.m_ui.SetOwner(w.m_hwnd);
         std::wstring err; assert(w.m_r.Init(w.m_hwnd, 96, &err));
+#if !defined(_WIN32)
+        w.m_r.m_retainFrame = true;
+#endif
         EnableWindowTransparency(w.m_hwnd);
         auto tab = std::make_shared<TerminalTab>();
         w.m_tabs.push_back(tab); w.m_tabLayouts.push_back(std::make_unique<PaneLayout>(tab));

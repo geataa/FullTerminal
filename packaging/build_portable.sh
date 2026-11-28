@@ -104,9 +104,9 @@ echo "  -> AppImage hazır: ${APPIMAGE} ($(du -h "${APPIMAGE}" | cut -f1))"
 # 5. Build Extracted Portable Directory
 echo "[2/3] Generating Extracted Portable Directory..."
 rm -rf "${PORTABLE_DIR}"
-mkdir -p "${PORTABLE_DIR}/portable_data"
-cp "${ROOT_DIR}/build/fullterminal" "${PORTABLE_DIR}/fullterminal"
-chmod 755 "${PORTABLE_DIR}/fullterminal"
+mkdir -p "${PORTABLE_DIR}/bin" "${PORTABLE_DIR}/portable_data"
+cp "${ROOT_DIR}/build/fullterminal" "${PORTABLE_DIR}/bin/fullterminal"
+chmod 755 "${PORTABLE_DIR}/bin/fullterminal"
 
 if [ -f "${ROOT_DIR}/resources/app.png" ]; then
     mkdir -p "${PORTABLE_DIR}/resources"
@@ -117,7 +117,7 @@ cat << 'LAUNCHER_EOF' > "${PORTABLE_DIR}/FullTerminal"
 #!/bin/sh
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 export FULLTERMINAL_DATA_DIR="${SCRIPT_DIR}/portable_data"
-exec "${SCRIPT_DIR}/fullterminal" "$@"
+exec "${SCRIPT_DIR}/bin/fullterminal" "$@"
 LAUNCHER_EOF
 chmod 755 "${PORTABLE_DIR}/FullTerminal"
 

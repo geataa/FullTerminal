@@ -718,6 +718,11 @@ void Renderer::End() {
     if (!m_drawing) return;
     m_drawing = false;
     glFlush();
+    if (m_retainFrame && m_width > 0 && m_height > 0) {
+        m_readbackBuf.resize((size_t)m_width * m_height);
+        glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, m_width, m_height, GL_BGRA, GL_UNSIGNED_BYTE, m_readbackBuf.data());
+    }
     glXSwapBuffers(m_xdisplay, m_xwindow);
     glReadBuffer(GL_FRONT);
 }
@@ -1234,8 +1239,21 @@ bool Renderer::SaveScreenshot(const wchar_t* filename) {
     std::ofstream out(path, std::ios::binary);
     if (!out.is_open()) return false;
 
-    std::vector<uint8_t> pixels(m_width * m_height * 4);
-    glReadPixels(0, 0, m_width, m_height, GL_BGRA, GL_UNSIGNED_BYTE, pixels.data());
+    std::vector<uint8_t> pixels((size_t)m_width * m_height * 4);
+    if (m_retainFrame && m_readbackBuf.size() == (size_t)m_width * m_height) {
+        std::memcpy(pixels.data(), m_readbackBuf.data(), pixels.size());
+    } else {
+        glReadBuffer(GL_FRONT);
+        glReadPixels(0, 0, m_width, m_height, GL_BGRA, GL_UNSIGNED_BYTE, pixels.data());
+        bool anyNonZero = false;
+        for (uint8_t b : pixels) {
+            if (b != 0) { anyNonZero = true; break; }
+        }
+        if (!anyNonZero) {
+            glReadBuffer(GL_BACK);
+            glReadPixels(0, 0, m_width, m_height, GL_BGRA, GL_UNSIGNED_BYTE, pixels.data());
+        }
+    }
 
     // 24-bit veya 32-bit BMP dosyasi yaz
     const uint32_t fileHeaderSize = 14;

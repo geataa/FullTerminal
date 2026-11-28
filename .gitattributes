@@ -2,3 +2,6 @@
 vendor/native/ports/**/*.diff text eol=lf -whitespace
 vendor/native/ports/**/*.patch text eol=lf -whitespace
 vendor/native/licenses/* -whitespace
+*.sh text eol=lf
+Makefile text eol=lf
+FullTerminal text eol=lf

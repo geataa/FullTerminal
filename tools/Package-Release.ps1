@@ -53,7 +53,7 @@ Copy-Item -LiteralPath (Join-Path $repo 'vendor\native\README.md') -Destination 
 # are never included. This source archive is also available separately.
 $sourceStage = Join-Path $dist ([guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $sourceStage | Out-Null
-foreach ($name in @('src','resources','cmake','tools','tests','vendor','CMakeLists.txt','build.bat','README.md','LICENSE')) {
+foreach ($name in @('src','resources','cmake','tools','tests','vendor','packaging','CMakeLists.txt','Makefile','build.bat','FullTerminal','README.md','LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $sourceStage -Recurse
 }
 Compress-Archive -Path (Join-Path $sourceStage '*') -DestinationPath (Join-Path $dist 'FullTerminal-Rebuild-Sources.zip') -Force
@@ -68,6 +68,7 @@ $checksums = foreach ($name in @('FullTerminal.exe', $zipName, 'FullTerminal-Por
     "$hash  $name"
 }
 $checksums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+$checksums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS-windows.txt') -Encoding ascii
 if ($env:GITHUB_ENV) {
     "RELEASE_TAG=$tag", "ZIP_NAME=$zipName" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
 }

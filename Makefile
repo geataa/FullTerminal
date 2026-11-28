@@ -3,6 +3,7 @@ CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-resul
 NATIVE_PREFIX := build/native-installed/x64-linux-static
 NATIVE_STAMP := $(NATIVE_PREFIX)/lib/libmariadbclient.a
 INCLUDES := -Isrc -Ivendor/sqlite -I$(NATIVE_PREFIX)/include -I$(NATIVE_PREFIX)/include/mysql
+INCLUDES += $(shell pkg-config --cflags freetype2 fontconfig x11 gl 2>/dev/null || echo -I/usr/include/freetype2)
 CC ?= gcc
 CFLAGS ?= -O2
 SQLITE_DEFS := -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_COLUMN_METADATA
@@ -73,7 +74,7 @@ SRCS := \
     src/ui/MainWindow_Database.cpp \
     src/platform/linux/LinuxNative.cpp
 
-OBJS := $(patsubst %.cpp,build/obj/%.o,$(SRCS)) build/obj/vendor/sqlite/sqlite3.o
+OBJS := $(patsubst %.cpp,build/linux/obj/%.o,$(SRCS)) build/linux/obj/vendor/sqlite/sqlite3.o
 TARGET := build/fullterminal
 
 .PHONY: all build clean test deb portable appimage release install
@@ -90,28 +91,28 @@ $(TARGET): $(OBJS) $(NATIVE_STAMP)
 	$(CXX) $(OBJS) -Wl,--start-group $(NATIVE_LIBS) -Wl,--end-group -o $@ $(LDFLAGS) $(LIBS)
 	@echo "Build complete: $(TARGET)"
 
-build/obj/%.o: %.cpp $(NATIVE_STAMP)
+build/linux/obj/%.o: %.cpp $(NATIVE_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -MMD -MP $(INCLUDES) -c $< -o $@
 
 -include $(OBJS:.o=.d)
 
 # Gomulu SQLite (Windows surumuyle ayni amalgamation)
-build/obj/vendor/sqlite/sqlite3.o: vendor/sqlite/sqlite3.c
+build/linux/obj/vendor/sqlite/sqlite3.o: vendor/sqlite/sqlite3.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(SQLITE_DEFS) -c $< -o $@
 
 # ---------------------------------------------------------------- testler --
 # CMake (Windows) duzeniyle ayni: cekirdek kitaplik + GUI kitapligi, her test
-# kendi calisma klasorunde (build/test-runs/<ad>) 60 sn zaman asimiyla kosar.
-CORE_OBJS := $(filter-out build/obj/src/main.o build/obj/src/ui/MainWindow%,$(OBJS))
-GUI_OBJS := $(filter build/obj/src/ui/MainWindow%,$(OBJS))
+# kendi calisma klasorunde (build/linux/test-runs/<ad>) 60 sn zaman asimiyla kosar.
+CORE_OBJS := $(filter-out build/linux/obj/src/main.o build/linux/obj/src/ui/MainWindow%,$(OBJS))
+GUI_OBJS := $(filter build/linux/obj/src/ui/MainWindow%,$(OBJS))
 
-build/libft_core.a: $(CORE_OBJS)
+build/linux/libft_core.a: $(CORE_OBJS)
 	@rm -f $@
 	ar rcs $@ $^
 
-build/libft_gui.a: $(GUI_OBJS)
+build/linux/libft_gui.a: $(GUI_OBJS)
 	@rm -f $@
 	ar rcs $@ $^
 
@@ -121,27 +122,27 @@ LINUX_TESTS := i18n theme_consistency opacity_accent osc_semantics session_recor
     swarm_workspace pty_daemon_linux mcp_panes window_presentation sftp_navigation \
     database database_ui database_native
 GUI_TESTS := window_presentation database_ui
-TEST_BINS := $(addprefix build/tests/test_,$(LINUX_TESTS))
+TEST_BINS := $(addprefix build/linux/tests/test_,$(LINUX_TESTS))
 
-build/tests/test_%: tests/test_%.cpp build/libft_core.a build/libft_gui.a $(NATIVE_STAMP)
+build/linux/tests/test_%: tests/test_%.cpp build/linux/libft_core.a build/linux/libft_gui.a $(NATIVE_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -UNDEBUG $(INCLUDES) $< -o $@ -Wl,--start-group \
-	    $(if $(filter $*,$(GUI_TESTS)),build/libft_gui.a) build/libft_core.a $(NATIVE_LIBS) -Wl,--end-group $(LDFLAGS) $(LIBS)
+	    $(if $(filter $*,$(GUI_TESTS)),build/linux/libft_gui.a) build/linux/libft_core.a $(NATIVE_LIBS) -Wl,--end-group $(LDFLAGS) $(LIBS)
 
 test: $(TARGET) $(TEST_BINS)
 	@echo "Running test suite..."
 	@fail=0; for t in $(LINUX_TESTS); do \
-	    d=build/test-runs/$$t; rt=/tmp/ft-rt-$$$$-$$t; rm -rf $$d $$rt; mkdir -p $$d/bin $$d/portable_data $$rt && chmod 700 $$rt; \
+	    d=build/linux/test-runs/$$t; rt=/tmp/ft-rt-$$$$-$$t; rm -rf $$d $$rt; mkdir -p $$d/bin $$d/portable_data $$rt && chmod 700 $$rt; \
 	    printf '%-24s ' "$$t"; \
-	    if (cd $$d && FULLTERMINAL_DATA_DIR="$$PWD/portable_data" XDG_RUNTIME_DIR="$$rt" timeout 60 ../../tests/test_$$t > run.log 2>&1); then echo PASS; \
-	    else echo "FAIL (build/test-runs/$$t/run.log)"; tail -n 20 $$d/run.log; fail=1; fi; \
+	    if (cd $$d && FULLTERMINAL_DATA_DIR="$$PWD/portable_data" XDG_RUNTIME_DIR="$$rt" timeout 60 $(abspath build/linux/tests)/test_$$t > run.log 2>&1); then echo PASS; \
+	    else echo "FAIL (build/linux/test-runs/$$t/run.log)"; tail -n 20 $$d/run.log; fail=1; fi; \
 	    rm -rf $$rt; \
 	done; \
 	if command -v python3 >/dev/null; then \
 	    printf '%-24s ' http_transport; \
 	    rt=/tmp/ft-rt-$$$$-http; rm -rf $$rt; mkdir -p $$rt && chmod 700 $$rt; \
-	    if XDG_RUNTIME_DIR="$$rt" timeout 45 python3 tests/test_http_transport.py $(abspath $(TARGET)) $(abspath build/test-runs) > build/test-runs/http_transport.log 2>&1; then echo PASS; \
-	    else rc=$$?; if [ $$rc = 77 ]; then echo SKIP; else echo "FAIL (build/test-runs/http_transport.log)"; tail -n 20 build/test-runs/http_transport.log; fail=1; fi; fi; \
+	    if XDG_RUNTIME_DIR="$$rt" timeout 45 python3 tests/test_http_transport.py $(abspath $(TARGET)) $(abspath build/linux/test-runs) > build/linux/test-runs/http_transport.log 2>&1; then echo PASS; \
+	    else rc=$$?; if [ $$rc = 77 ]; then echo SKIP; else echo "FAIL (build/linux/test-runs/http_transport.log)"; tail -n 20 build/linux/test-runs/http_transport.log; fail=1; fi; fi; \
 	    rm -rf $$rt; \
 	fi; \
 	if [ $$fail = 0 ]; then echo "All tests passed successfully!"; else echo "Some tests FAILED"; exit 1; fi
@@ -160,4 +161,4 @@ release: $(TARGET)
 	@./packaging/package_release_linux.sh
 
 clean:
-	rm -rf build/obj build/tests build/test-runs build/libft_core.a build/libft_gui.a $(TARGET) packaging/deb/ build/*.deb dist/ /tmp/FullTerminal.AppDir /tmp/FullTerminal-portable
+	rm -rf build/linux $(TARGET) packaging/deb/ build/*.deb dist/fullterminal* dist/FullTerminal-*.AppImage dist/FullTerminal-*-linux-* dist/FullTerminal-portable dist/SHA256SUMS-linux.txt /tmp/FullTerminal.AppDir /tmp/FullTerminal-portable /tmp/ft-deb-stage
