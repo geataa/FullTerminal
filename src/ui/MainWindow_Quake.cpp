@@ -1,9 +1,33 @@
 #include "ui/MainWindowInternal.h"
 
+#if !defined(_WIN32)
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
+#include <dlfcn.h>
+#include <poll.h>
+#ifdef None
+#undef None
+#endif
+#ifdef Status
+#undef Status
+#endif
+#ifdef Success
+#undef Success
+#endif
+#ifdef True
+#undef True
+#endif
+#ifdef False
+#undef False
+#endif
+#include <future>
+#endif
+
 namespace ft {
 
 namespace {
 
+#if defined(_WIN32)
 // KENDI is parcaciginda: UI is parcacigi bir an tikanirsa (senkron komut,
 // modal dongu) Windows kancayi zaman asimindan sessizce kaldirmasin.
 std::atomic<int>  g_hookVk{ 0 };
@@ -110,7 +134,285 @@ bool StartKeyHook(HWND target, int vk, int mods, int vk2 = 0) {
     }
     return ok;
 }
+#else
+std::atomic<int>  g_lnxHookVk{ 0 };
+std::atomic<int>  g_lnxHookVk2{ 0 };
+std::atomic<int>  g_lnxHookMods{ 0 };
+std::atomic<HWND> g_lnxHookTarget{ nullptr };
+std::atomic<bool> g_lnxHookStop{ false };
+std::thread       g_lnxHookThread;
 
+KeySym LnxVkToKeySym(int vk) {
+    if (vk >= VK_F1 && vk <= VK_F24) return XK_F1 + (vk - VK_F1);
+    if (vk >= 'A' && vk <= 'Z') return XK_a + (vk - 'A');
+    if (vk >= '0' && vk <= '9') return XK_0 + (vk - '0');
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return XK_KP_0 + (vk - VK_NUMPAD0);
+    switch (vk) {
+    case VK_SPACE:  return XK_space;
+    case VK_PAUSE:  return XK_Pause;
+    case VK_SCROLL: return XK_Scroll_Lock;
+    case VK_INSERT: return XK_Insert;
+    case VK_DELETE: return XK_Delete;
+    case VK_HOME:   return XK_Home;
+    case VK_END:    return XK_End;
+    case VK_PRIOR:  return XK_Prior;
+    case VK_NEXT:   return XK_Next;
+    case VK_TAB:    return XK_Tab;
+    case VK_RETURN: return XK_Return;
+    case VK_ESCAPE: return XK_Escape;
+    case VK_BACK:   return XK_BackSpace;
+    case VK_UP:     return XK_Up;
+    case VK_DOWN:   return XK_Down;
+    case VK_LEFT:   return XK_Left;
+    case VK_RIGHT:  return XK_Right;
+    case 0xC0:      return XK_grave;
+    case 0xBA:      return XK_semicolon;
+    case 0xBB:      return XK_equal;
+    case 0xBC:      return XK_comma;
+    case 0xBD:      return XK_minus;
+    case 0xBE:      return XK_period;
+    case 0xBF:      return XK_slash;
+    case 0xDB:      return XK_bracketleft;
+    case 0xDC:      return XK_backslash;
+    case 0xDD:      return XK_bracketright;
+    case 0xDE:      return XK_apostrophe;
+    default:        return 0;
+    }
+}
+
+KeyCode LnxVkToKeyCode(Display* d, int vk) {
+    if (!d || vk <= 0) return 0;
+    if (vk == 0xC0) { // VK_OEM_3 (` / ~ veya TR Q klavyede " / é)
+        for (KeySym ks : { (KeySym)XK_grave, (KeySym)XK_quotedbl, (KeySym)XK_apostrophe, (KeySym)XK_asciitilde }) {
+            const KeyCode kc = XKeysymToKeycode(d, ks);
+            if (kc != 0) return kc;
+        }
+        return (KeyCode)49;
+    }
+    const KeySym ks = LnxVkToKeySym(vk);
+    return ks ? XKeysymToKeycode(d, ks) : 0;
+}
+
+void NotifyHotkeyTarget(Display* hookDpy, HWND target) {
+    if (!target) return;
+    PostMessageW(target, WM_HOTKEY, (WPARAM)kQuakeHotKeyId, 0);
+    auto* lh = reinterpret_cast<LinuxWindowHandle*>(target);
+    if (hookDpy && lh && lh->window) {
+        XEvent wake{};
+        wake.xclient.type = ClientMessage;
+        wake.xclient.display = hookDpy;
+        wake.xclient.window = (Window)lh->window;
+        wake.xclient.message_type = XInternAtom(hookDpy, "_FT_WAKE", 0);
+        wake.xclient.format = 32;
+        XSendEvent(hookDpy, (Window)lh->window, 0, 0, &wake);
+        XFlush(hookDpy);
+    }
+}
+
+struct LnxXIEventMask {
+    int deviceid;
+    int mask_len;
+    unsigned char* mask;
+};
+
+struct LnxXIRawEvent {
+    int type;
+    unsigned long serial;
+    int send_event;
+    Display* display;
+    int extension;
+    int evtype;       // 13 = XI_RawKeyPress, 14 = XI_RawKeyRelease
+    unsigned long time;
+    int deviceid;
+    int sourceid;
+    int detail;       // X11 KeyCode
+    int flags;        // (1 << 16) = XIKeyRepeat
+};
+
+void StopKeyHook() {
+    g_lnxHookStop = true;
+    if (g_lnxHookThread.joinable()) g_lnxHookThread.join();
+    g_lnxHookVk = 0;
+    g_lnxHookVk2 = 0;
+    g_lnxHookMods = 0;
+    g_lnxHookTarget = nullptr;
+}
+
+bool StartKeyHook(HWND target, int vk, int mods, int vk2 = 0) {
+    if (vk <= 0 || (vk != 0xC0 && LnxVkToKeySym(vk) == 0)) return false;
+    if (vk2 != 0 && (vk2 != 0xC0 && LnxVkToKeySym(vk2) == 0)) return false;
+    g_lnxHookVk = vk;
+    g_lnxHookVk2 = vk2;
+    g_lnxHookMods = mods;
+    g_lnxHookTarget = target;
+    if (g_lnxHookThread.joinable()) return true;
+
+    g_lnxHookStop = false;
+    std::promise<bool> ready;
+    auto fut = ready.get_future();
+    g_lnxHookThread = std::thread([p = std::move(ready)]() mutable {
+        Display* d = XOpenDisplay(nullptr);
+        if (!d) {
+            p.set_value(false);
+            return;
+        }
+        const Window root = DefaultRootWindow(d);
+
+        // XInput2 (XI_RawKeyPress / XI_RawKeyRelease): sifir yoklama (0% CPU), baska bir uygulama
+        // (orn. Guake / GNOME) pasif XGrabKey tutsa bile donanim tus olayini aninda yakalar.
+        bool haveXi2 = false;
+        int xiOpcode = 0, firstEv = 0, firstErr = 0;
+        static void* xiLib = dlopen("libXi.so.6", RTLD_LAZY);
+        if (xiLib && XQueryExtension(d, "XInputExtension", &xiOpcode, &firstEv, &firstErr)) {
+            using PFN_XIQueryVersion = int (*)(Display*, int*, int*);
+            using PFN_XISelectEvents = int (*)(Display*, Window, LnxXIEventMask*, int);
+            auto fnVer = reinterpret_cast<PFN_XIQueryVersion>(dlsym(xiLib, "XIQueryVersion"));
+            auto fnSel = reinterpret_cast<PFN_XISelectEvents>(dlsym(xiLib, "XISelectEvents"));
+            int maj = 2, min = 0;
+            if (fnVer && fnSel && fnVer(d, &maj, &min) == 0) {
+                unsigned char maskBits[4] = { 0, (unsigned char)((1 << 5) | (1 << 6)), 0, 0 }; // bits 13 & 14
+                LnxXIEventMask em{ 1 /* XIAllMasterDevices */, 4, maskBits };
+                if (fnSel(d, root, &em, 1) == 0) {
+                    XFlush(d);
+                    haveXi2 = true;
+                }
+            }
+        }
+
+        p.set_value(true);
+        bool firstArmed = false;
+        bool fired = false;
+
+        auto queryMods = [&]() -> int {
+            Window rr = 0, cr = 0;
+            int rx = 0, ry = 0, wx = 0, wy = 0;
+            unsigned int mask = 0;
+            XQueryPointer(d, root, &rr, &cr, &rx, &ry, &wx, &wy, &mask);
+            int curMods = 0;
+            if (mask & ControlMask) curMods |= MOD_CONTROL;
+            if (mask & Mod1Mask)    curMods |= MOD_ALT;
+            if (mask & ShiftMask)   curMods |= MOD_SHIFT;
+            if (mask & Mod4Mask)    curMods |= MOD_WIN;
+            return curMods;
+        };
+
+        if (haveXi2) {
+            const int xfd = ConnectionNumber(d);
+            bool downKc[256]{};
+            while (!g_lnxHookStop.load(std::memory_order_relaxed)) {
+                while (XPending(d) > 0) {
+                    XEvent ev{};
+                    XNextEvent(d, &ev);
+                    if (ev.xcookie.type == GenericEvent && ev.xcookie.extension == xiOpcode &&
+                        XGetEventData(d, &ev.xcookie)) {
+                        const auto* raw = static_cast<const LnxXIRawEvent*>(ev.xcookie.data);
+                        const int evtype = raw->evtype;
+                        const int kc = raw->detail;
+                        const bool isRepeat = (raw->flags & (1 << 16)) != 0;
+                        XFreeEventData(d, &ev.xcookie);
+
+                        if (kc <= 0 || kc >= 256) continue;
+                        if (evtype == 13 /* XI_RawKeyPress */) {
+                            if (isRepeat) continue;
+                            downKc[kc] = true;
+                        } else if (evtype == 14 /* XI_RawKeyRelease */) {
+                            downKc[kc] = false;
+                        } else {
+                            continue;
+                        }
+
+                        const int k1 = g_lnxHookVk.load(std::memory_order_relaxed);
+                        const int k2 = g_lnxHookVk2.load(std::memory_order_relaxed);
+                        const int wantMods = g_lnxHookMods.load(std::memory_order_relaxed);
+                        const KeyCode kc1 = LnxVkToKeyCode(d, k1);
+                        const KeyCode kc2 = k2 ? LnxVkToKeyCode(d, k2) : 0;
+
+                        if (kc1 && kc2) {
+                            const bool d1 = downKc[kc1];
+                            const bool d2 = downKc[kc2];
+                            if (!d1) {
+                                firstArmed = false;
+                                fired = false;
+                            } else if (!d2 && queryMods() == wantMods) {
+                                firstArmed = true;
+                            }
+                            if ((firstArmed || d1) && d2 && queryMods() == wantMods) {
+                                if (!fired) {
+                                    fired = true;
+                                    NotifyHotkeyTarget(d, g_lnxHookTarget.load());
+                                }
+                            }
+                            if (!d2) fired = false;
+                        } else if (kc1) {
+                            if (kc == (int)kc1) {
+                                if (downKc[kc1] && queryMods() == wantMods) {
+                                    if (!fired) {
+                                        fired = true;
+                                        NotifyHotkeyTarget(d, g_lnxHookTarget.load());
+                                    }
+                                } else if (!downKc[kc1]) {
+                                    fired = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (g_lnxHookStop.load(std::memory_order_relaxed)) break;
+                struct pollfd pfd{ xfd, POLLIN, 0 };
+                poll(&pfd, 1, 100);
+            }
+        } else {
+            while (!g_lnxHookStop.load(std::memory_order_relaxed)) {
+                char keymap[32]{};
+                XQueryKeymap(d, keymap);
+                const int curMods = queryMods();
+
+                auto isDown = [&](int v) -> bool {
+                    const KeyCode kc = LnxVkToKeyCode(d, v);
+                    return kc != 0 && (keymap[kc >> 3] & (1 << (kc & 7))) != 0;
+                };
+
+                const int k1 = g_lnxHookVk.load(std::memory_order_relaxed);
+                const int k2 = g_lnxHookVk2.load(std::memory_order_relaxed);
+                const int wantMods = g_lnxHookMods.load(std::memory_order_relaxed);
+
+                if (k1 && k2) {
+                    const bool d1 = isDown(k1);
+                    const bool d2 = isDown(k2);
+                    if (!d1) {
+                        firstArmed = false;
+                        fired = false;
+                    } else if (!d2 && curMods == wantMods) {
+                        firstArmed = true;
+                    }
+                    if ((firstArmed || d1) && d2 && curMods == wantMods) {
+                        if (!fired) {
+                            fired = true;
+                            NotifyHotkeyTarget(d, g_lnxHookTarget.load());
+                        }
+                    }
+                    if (!d2) fired = false;
+                } else if (k1) {
+                    const bool d1 = isDown(k1);
+                    if (d1 && curMods == wantMods) {
+                        if (!fired) {
+                            fired = true;
+                            NotifyHotkeyTarget(d, g_lnxHookTarget.load());
+                        }
+                    } else if (!d1) {
+                        fired = false;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        XCloseDisplay(d);
+    });
+    const bool ok = fut.get();
+    if (!ok && g_lnxHookThread.joinable()) g_lnxHookThread.join();
+    return ok;
+}
+#endif
 
 } // namespace
 
@@ -129,7 +431,11 @@ void MainWindow::PostQuake(QuakeCmd c) {
 }
 
 int MainWindow::QuakeGrip() const {
+#if !defined(_WIN32)
+    return std::max(6, (int)std::floor(8.0f * m_lay.scale));
+#else
     return std::max(4, (int)std::floor(5.0f * m_lay.scale));
+#endif
 }
 
 void MainWindow::SetCornerPreference(bool round) {
@@ -216,8 +522,24 @@ std::wstring MainWindow::HotkeyName(int vk, int mods, int vk2) const {
         case VK_NEXT:   return L"PgDn";
         case VK_TAB:    return L"Tab";
         case VK_RETURN: return L"Enter";
+#if !defined(_WIN32)
+        case 0xC0:      return L"` / \"";
+        case 0xBA:      return L";";
+        case 0xBB:      return L"=";
+        case 0xBC:      return L",";
+        case 0xBD:      return L"-";
+        case 0xBE:      return L".";
+        case 0xBF:      return L"/";
+        case 0xDB:      return L"[";
+        case 0xDC:      return L"\\";
+        case 0xDD:      return L"]";
+        case 0xDE:      return L"'";
+#endif
         default: break;
         }
+#if !defined(_WIN32)
+        if ((k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9')) return std::wstring(1, (wchar_t)k);
+#endif
         // Yazilabilir tuslarda klavye duzenine gore karakteri goster (TR Q: " , OEM_3)
         const UINT ch = MapVirtualKeyW((UINT)k, MAPVK_VK_TO_CHAR) & 0x7FFFFFFF;
         if (ch >= 0x21) return std::wstring(1, (wchar_t)towupper((wint_t)ch));
@@ -422,6 +744,9 @@ void MainWindow::QuakeReapply() {
         m_quakeVisH = -1;
         QuakeApplyFrame(1.0f);
         OnResize();
+#if !defined(_WIN32)
+        if (m_r.Ready() && IsWindowVisible(m_hwnd)) Render();
+#endif
     }
     m_dirty = true;
 }
@@ -652,14 +977,27 @@ void MainWindow::DrawVisorSettings(float x0, float x1, float labelW, float rowH,
         y += rowH + dp(8);
     }
 
-    if (m_ui.Check(8052, D2D1::RectF(x0 + labelW, y, x1, y + rowH), m_cfg.quakeHideOnLoseFocus,
-                   Tr(Msg::VisorAutoHide))) {
-        save = true;
+    label(Tr(Msg::VisorAutoHide));
+    {
+        int autoHideIdx = m_cfg.quakeHideOnLoseFocus ? 0 : 1;
+        const std::vector<std::wstring> items = {
+            TrText(L"On (Auto-hide)", L"Açık (Gizle)"),
+            TrText(L"Off (Stay pinned)", L"Kapalı (Sabit Tut)")
+        };
+        if (m_ui.Choice(8052, D2D1::RectF(x0 + labelW, y, x0 + labelW + dp(290), y + rowH), items, autoHideIdx)) {
+            m_cfg.quakeHideOnLoseFocus = (autoHideIdx == 0);
+            save = true;
+            Toast(m_cfg.quakeHideOnLoseFocus
+                  ? TrText(L"Auto-hide on focus loss: ON", L"Odak kaybında otomatik gizleme: AÇIK")
+                  : TrText(L"Auto-hide on focus loss: OFF (Visor stays pinned)", L"Odak kaybında otomatik gizleme: KAPALI (Sabit kalır)"));
+        }
+        y += rowH + dp(4);
+        note(TrText(L"When Off, clicking another app keeps the drop-down console open on screen until toggled with your hotkey.",
+                    L"Kapalı seçildiğinde başka bir uygulamaya tıklasanız bile Visor kapanmaz; yalnızca kısayol tuşuyla gizlenir."), 34);
     }
-    y += rowH + dp(8);
 
     if (m_ui.Check(8059, D2D1::RectF(x0 + labelW, y, x1, y + rowH), m_cfg.launchAtStartup,
-                   TrText(L"Launch at Windows startup", L"Windows başlangıcında otomatik çalıştır"))) {
+                   TrText(L"Launch on startup", L"Açılışta otomatik çalıştır"))) {
         SetLaunchAtStartup(m_cfg.launchAtStartup);
         save = true;
     }
@@ -806,7 +1144,7 @@ void MainWindow::DrawSlideDrawer(const D2D1_RECT_F& a) {
                                               tr.left + std::floor(50 * s), tr.bottom - std::floor(6 * s));
         m_ui.Badge(bRect, p.badge.empty() ? L"TAB" : p.badge, p.accent ? p.accent : theme::Ac());
 
-        std::wstring title = Trunc(m_tabs[ti]->Title(), 24);
+        std::wstring title = Trunc(TabTitle(ti), 24);
         m_r.Text(title, D2D1::RectF(bRect.right + std::floor(8 * s), tr.top, tr.right - std::floor(36 * s), tr.bottom),
                  active ? theme::TextHi : theme::Text, 11.5f * s, Renderer::Align::Left, active);
 
@@ -885,6 +1223,9 @@ void MainWindow::DrawSlideDrawer(const D2D1_RECT_F& a) {
     y += std::floor(6 * s);
 
     // --- 3. Kubernetes YAML Yonetimi ---
+    if (K8sManager::Instance().RefreshIfChanged()) {
+        RefreshHubNodes(false);
+    }
     m_r.Fill(D2D1::RectF(drawerRect.left, y, drawerRect.right, y + 1), theme::Border);
     y += std::floor(10 * s);
 
@@ -903,26 +1244,40 @@ void MainWindow::DrawSlideDrawer(const D2D1_RECT_F& a) {
 
     const float btnHalfW = std::floor((drawerW - pad * 2 - std::floor(10 * s)) * 0.5f);
     const std::wstring addYamlLabel = TrText(L"+ Add YAML", L"+ YAML Ekle");
-    if (m_ui.Button(9350, D2D1::RectF(drawerRect.left + pad, y, drawerRect.left + pad + btnHalfW, y + std::floor(30 * s)), addYamlLabel.c_str())) {
-        std::wstring file;
-        if (PickYamlFile(m_hwnd, file)) {
-            std::wstring ierr;
-            if (K8sManager::Instance().ImportYamlFile(file, &ierr)) {
-                RefreshHubNodes();
-                const std::wstring ctx = K8sManager::Instance().KubeContextSummary();
-                Toast(ctx.empty() ? TrText(L"Kubernetes YAML file added", L"Kubernetes YAML dosyasi eklendi")
-                                  : TrText(L"YAML added. In new terminals: ", L"YAML eklendi. Yeni terminallerde: ") + ctx);
-            } else {
-                Toast(TrText(L"Could not import YAML: ", L"YAML ice aktarilamadi: ") + (ierr.empty() ? std::wstring(TrText(L"no valid resource", L"gecerli kaynak yok")) : ierr));
-            }
-        }
+    if (m_ui.Button(9350, D2D1::RectF(drawerRect.left + pad, y, drawerRect.left + pad + btnHalfW, y + std::floor(30 * s)), addYamlLabel.c_str(), true)) {
+        ImportYamlViaDialog();
     }
     const std::wstring expYamlLabel = TrText(L"📥 Export YAML", L"📥 YAML Export");
-    if (m_ui.Button(9351, D2D1::RectF(drawerRect.left + pad + btnHalfW + std::floor(10 * s), y, drawerRect.right - pad, y + std::floor(30 * s)), expYamlLabel.c_str(), true)) {
-        std::wstring exportPath = m_dataDir + L"\\k8s\\fullterminal-export.yaml";
+    if (m_ui.Button(9351, D2D1::RectF(drawerRect.left + pad + btnHalfW + std::floor(10 * s), y, drawerRect.right - pad, y + std::floor(30 * s)), expYamlLabel.c_str())) {
+        std::wstring k8sDir = m_dataDir + FT_PATH_SEP L"k8s";
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(k8sDir), ec);
+        std::wstring exportPath = k8sDir + FT_PATH_SEP L"fullterminal-export.yaml";
         if (K8sManager::Instance().ExportInventory(m_inv, m_hubNodes, exportPath)) {
             RefreshHubNodes();
-            Toast(TrText(L"K8s manifest exported: portable_data/k8s/...", L"K8s manifesti export edildi: portable_data/k8s/..."));
+            Toast(std::wstring(TrText(L"K8s manifest exported: ", L"K8s manifesti export edildi: ")) + exportPath);
+        }
+    }
+    if (K8sManager::Instance().KubeconfigCount() > 0) {
+        y += std::floor(36 * s);
+        const std::wstring curKube = (Active() && !Active()->KubeconfigPath().empty())
+            ? K8sManager::Instance().ResolveKubeconfigPath(Active()->KubeconfigPath())
+            : std::wstring();
+        const std::wstring summary = !curKube.empty()
+            ? K8sManager::Instance().KubeContextSummaryForPath(curKube)
+            : K8sManager::Instance().KubeContextSummary();
+        const std::wstring expEnvLabel = L"📤 KUBECONFIG -> Terminal (" + Trunc(summary, 28) + L")";
+        if (m_ui.Button(9352, D2D1::RectF(drawerRect.left + pad, y, drawerRect.right - pad, y + std::floor(30 * s)), expEnvLabel.c_str())) {
+            const size_t n = ExportKubeconfigToTerminals(true, false, curKube);
+            if (n > 0) {
+                Toast(std::wstring(TrText(L"KUBECONFIG exported: ", L"KUBECONFIG terminale aktarıldı: ")) + summary);
+                SetView(View::Terminal);
+            } else {
+                NewK8sTab();
+            }
+            ToggleSlideDrawer();
+            m_r.PopClip();
+            return;
         }
     }
     y += std::floor(42 * s);
@@ -945,6 +1300,21 @@ void MainWindow::DrawSlideDrawer(const D2D1_RECT_F& a) {
         ToggleSlideDrawer();
         m_r.PopClip();
         return;
+    }
+    if (InQuake()) {
+        y += std::floor(38 * s);
+        const std::wstring pinLbl = m_cfg.quakeHideOnLoseFocus
+            ? TrText(L"👁 Auto-hide on Focus Loss: ON", L"👁 Odak Kaybında Gizle: AÇIK")
+            : TrText(L"📌 Auto-hide on Focus Loss: OFF (Pinned)", L"📌 Odak Kaybında Gizle: KAPALI (Sabit)");
+        if (m_ui.Button(9362, D2D1::RectF(drawerRect.left + pad, y, drawerRect.right - pad, y + std::floor(30 * s)),
+                        pinLbl.c_str(), !m_cfg.quakeHideOnLoseFocus)) {
+            m_cfg.quakeHideOnLoseFocus = !m_cfg.quakeHideOnLoseFocus;
+            m_cfg.Save(m_dataDir);
+            Toast(m_cfg.quakeHideOnLoseFocus
+                  ? TrText(L"Auto-hide on focus loss: ON", L"Odak kaybında otomatik gizleme: AÇIK")
+                  : TrText(L"Auto-hide on focus loss: OFF (Pinned)", L"Odak kaybında otomatik gizleme: KAPALI (Sabit)"));
+            m_dirty = true;
+        }
     }
 
     m_r.PopClip();

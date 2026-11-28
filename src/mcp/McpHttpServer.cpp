@@ -1,5 +1,24 @@
+#if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+// Linux: BSD soketleri; Winsock adlari ince bir esleme ile ayni kodu calistirir.
+#include "core/Platform.h"
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <sys/time.h>
+using SOCKET = int;
+#define INVALID_SOCKET (-1)
+#define SD_SEND SHUT_WR
+struct WSADATA {};
+#define MAKEWORD(a, b) ((WORD)(((BYTE)(a)) | ((WORD)((BYTE)(b))) << 8))
+inline int WSAStartup(WORD, WSADATA*) { return 0; }
+inline int WSACleanup() { return 0; }
+inline int closesocket(SOCKET s) { return s >= 0 ? ::close(s) : 0; }
+#endif
 #include "mcp/McpHttpServer.h"
 #include "mcp/McpServer.h"
 #include "mcp/Json.h"
@@ -47,9 +66,13 @@ void CloseReply(SOCKET socket) {
     // Header-level rejections may leave a request body in flight. Closing with
     // unread input can reset the TCP connection and discard our 401/403 reply.
     // Drain briefly without processing the rejected body or waiting indefinitely.
+#if defined(_WIN32)
     DWORD timeout = 200;
+#else
+    timeval timeout{0, 200000};
+#endif
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
-    const auto deadline = GetTickCount64() + timeout;
+    const auto deadline = GetTickCount64() + 200;
     size_t drained = 0; char buffer[4096];
     while (drained < MaxBody && GetTickCount64() < deadline) {
         const int n = recv(socket, buffer, sizeof(buffer), 0);
@@ -59,7 +82,11 @@ void CloseReply(SOCKET socket) {
     closesocket(socket);
 }
 void Handle(SOCKET socket, int port) {
+#if defined(_WIN32)
     DWORD timeout = 5000;
+#else
+    timeval timeout{5, 0};
+#endif
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
     setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
     std::string data; char buffer[4096]; size_t end;
@@ -118,7 +145,9 @@ int McpHttpServer::Run() {
     if (!cfg.mcpEnabled || !cfg.mcpHttp || !TokenValid(WideToUtf8(cfg.mcpToken))) return 2;
     WSADATA wsa{}; if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 3;
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#if defined(_WIN32)
     BOOL exclusive = TRUE; setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&exclusive, sizeof(exclusive));
+#endif // Linux: SO_REUSEADDR verilmedigi icin port zaten ozel
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons((u_short)cfg.mcpPort); address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (listener == INVALID_SOCKET || bind(listener, (sockaddr*)&address, sizeof(address)) || listen(listener, 8)) {
         closesocket(listener); WSACleanup(); return 4;
@@ -127,7 +156,7 @@ int McpHttpServer::Run() {
         Settings current; current.Load(PortableDataDir());
         if (!current.mcpEnabled || !current.mcpHttp || current.mcpPort != cfg.mcpPort) break;
         fd_set ready; FD_ZERO(&ready); FD_SET(listener, &ready); timeval wait{0, 200000};
-        int count = select(0, &ready, nullptr, nullptr, &wait);
+        int count = select((int)listener + 1, &ready, nullptr, nullptr, &wait); // Winsock ilk parametreyi yok sayar
         if (count < 0) break;
         if (!count) continue;
         SOCKET client = accept(listener, nullptr, nullptr);

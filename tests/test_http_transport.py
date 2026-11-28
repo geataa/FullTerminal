@@ -58,7 +58,7 @@ def fragmented_rejection(header, expected):
         response.read()
 
 settings()
-process = subprocess.Popen([str(exe), "--mcp-http"], cwd=fixture, creationflags=subprocess.CREATE_NO_WINDOW)
+process = subprocess.Popen([str(exe), "--mcp-http"], cwd=fixture, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 try:
     for _ in range(100):
         try:

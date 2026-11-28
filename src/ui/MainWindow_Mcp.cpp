@@ -1,4 +1,11 @@
 #include "ui/MainWindowInternal.h"
+#if !defined(_WIN32)
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <thread>
+#endif
 #include "mcp/McpBridge.h"
 #include "mcp/Json.h"
 #include <sstream>
@@ -6,6 +13,7 @@
 namespace ft {
 
 LRESULT MainWindow::OnCopyData(HWND fromHwnd, const COPYDATASTRUCT* cds) {
+#if defined(_WIN32)
     (void)fromHwnd;
     constexpr size_t mapCapacity = 4 * 1024 * 1024;
     if (!cds || cds->dwData != FT_IPC_MAGIC || !cds->lpData || cds->cbData == 0 || cds->cbData > mapCapacity) {
@@ -54,6 +62,11 @@ LRESULT MainWindow::OnCopyData(HWND fromHwnd, const COPYDATASTRUCT* cds) {
     UnmapViewOfFile(pBuf);
     CloseHandle(hMap);
     return 1;
+#else
+    (void)fromHwnd;
+    (void)cds;
+    return 0;
+#endif
 }
 
 void MainWindow::HandleMcpRequest(const json::Value& req, json::Value& resp) {
@@ -108,7 +121,7 @@ void MainWindow::HandleMcpList(json::Value& resp) {
 
         std::wstring tabTitle = L"Tab " + std::to_wstring(t + 1);
         if (t < m_tabs.size() && m_tabs[t]) {
-            tabTitle = m_tabs[t]->Title();
+            tabTitle = TabTitle(t);
         }
         tObj["title"] = WideToUtf8(tabTitle);
 
@@ -273,6 +286,12 @@ void MainWindow::HandleMcpSplit(const json::Value& req, json::Value& resp) {
         return;
     }
 
+    if (m_tabLayouts[targetTabIdx]->CustomTitle().empty()) {
+        const std::wstring existingCustom = TabCustomTitle(targetTabIdx);
+        if (!existingCustom.empty()) {
+            m_tabLayouts[targetTabIdx]->SetCustomTitle(existingCustom);
+        }
+    }
     m_tabLayouts[targetTabIdx]->SplitActive(dir, newTab);
     m_tabs[targetTabIdx] = m_tabLayouts[targetTabIdx]->GetFocusedTab();
     const uint32_t newPaneId = m_tabLayouts[targetTabIdx]->FindPaneIdByTab(newTab.get());
@@ -453,7 +472,7 @@ void MainWindow::ToggleSessionRecording() {
         Toast(std::wstring(Tr(Msg::LogsStopRecording)) + L": " + name);
         m_dirty = true;
     } else {
-        std::wstring recDir = m_dataDir + L"\\recordings";
+        std::wstring recDir = m_dataDir + FT_PATH_SEP L"recordings";
         CreateDirectoryW(recDir.c_str(), nullptr);
 
         SYSTEMTIME st;
@@ -461,7 +480,7 @@ void MainWindow::ToggleSessionRecording() {
         wchar_t fname[128];
         swprintf_s(fname, L"session_%04d%02d%02d_%02d%02d%02d.ftrec",
                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        std::wstring fullPath = recDir + L"\\" + fname;
+        std::wstring fullPath = recDir + FT_PATH_SEP + fname;
 
         if (t->StartRecording(fullPath)) {
             Toast(std::wstring(Tr(Msg::LogsRecordSession)) + L": " + std::wstring(fname));
@@ -487,14 +506,14 @@ void MainWindow::HandleMcpRecord(const json::Value& req, json::Value& resp) {
             if (t->Recorder()) resp["file_path"] = WideToUtf8(t->Recorder()->FilePath());
             return;
         }
-        std::wstring recDir = m_dataDir + L"\\recordings";
+        std::wstring recDir = m_dataDir + FT_PATH_SEP L"recordings";
         CreateDirectoryW(recDir.c_str(), nullptr);
         SYSTEMTIME st;
         GetLocalTime(&st);
         wchar_t fname[128];
         swprintf_s(fname, L"session_%04d%02d%02d_%02d%02d%02d.ftrec",
                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-        std::wstring fullPath = recDir + L"\\" + fname;
+        std::wstring fullPath = recDir + FT_PATH_SEP + fname;
         if (req.has("file_path")) {
             std::string cp = req["file_path"].as_string();
             if (!cp.empty()) fullPath = Utf8ToWide(cp);
@@ -543,6 +562,7 @@ void MainWindow::HandleMcpRecord(const json::Value& req, json::Value& resp) {
 } // namespace ft
 
 namespace ft {
+#if defined(_WIN32)
 void MainWindow::SyncMcpHttp() {
     const std::wstring signature = std::to_wstring(m_cfg.mcpEnabled) + L":" +
         std::to_wstring(m_cfg.mcpHttp) + L":" + std::to_wstring(m_cfg.mcpPort) + L":" + m_cfg.mcpToken;
@@ -581,4 +601,63 @@ void MainWindow::SyncMcpHttp() {
     }
     if (!m_httpProcess) { CloseHandle(m_httpJob); m_httpJob = nullptr; }
 }
+#else
+// Linux: Windows'taki "is nesnesi + KILL_ON_JOB_CLOSE" yerine ayri surec + PR_SET_PDEATHSIG.
+// GUI kapanirsa/olurse cocuk SIGTERM alir; ayar degisince eski surec durdurulup yenisi baslar.
+void MainWindow::StopLinuxMcpHttp(int waitMs) {
+    if (m_lnxHttpPid <= 0) return;
+    ::kill(m_lnxHttpPid, SIGTERM);
+    int status = 0;
+    for (int waited = 0; waited < waitMs; waited += 20) {
+        if (::waitpid(m_lnxHttpPid, &status, WNOHANG) == m_lnxHttpPid) { m_lnxHttpPid = -1; return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ::kill(m_lnxHttpPid, SIGKILL);
+    ::waitpid(m_lnxHttpPid, &status, 0);
+    m_lnxHttpPid = -1;
+}
+void MainWindow::SyncMcpHttp() {
+    const std::wstring signature = std::to_wstring(m_cfg.mcpEnabled) + L":" +
+        std::to_wstring(m_cfg.mcpHttp) + L":" + std::to_wstring(m_cfg.mcpPort) + L":" + m_cfg.mcpToken;
+    if (signature == m_httpSignature) {
+        if (m_lnxHttpPid > 0) {
+            int status = 0;
+            if (::waitpid(m_lnxHttpPid, &status, WNOHANG) == m_lnxHttpPid) {
+                m_lnxHttpPid = -1;
+                const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+                if (code) Toast(TrText(L"MCP HTTP could not start. Check port and token.", L"MCP HTTP başlatılamadı. Port ve token değerini kontrol et."));
+            }
+        }
+        return;
+    }
+    m_httpSignature = signature;
+    StopLinuxMcpHttp(2000);
+    if (!m_cfg.mcpEnabled || !m_cfg.mcpHttp) return;
+    if (m_cfg.mcpToken.size() < 32) {
+        Toast(TrText(L"MCP HTTP needs a token of at least 32 characters.", L"MCP HTTP için en az 32 karakterli token gerekli."));
+        return;
+    }
+    m_cfg.Save(m_dataDir);
+    std::string exe;
+    if (const char* appimage = getenv("APPIMAGE"); appimage && *appimage) exe = appimage;
+    else {
+        char buf[4096]{};
+        const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) exe.assign(buf, (size_t)n);
+    }
+    if (exe.empty()) return;
+    const pid_t parent = ::getpid();
+    const pid_t pid = ::fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (::getppid() != parent) _exit(1);
+        const int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) { ::dup2(devnull, 0); ::dup2(devnull, 1); ::dup2(devnull, 2); if (devnull > 2) ::close(devnull); }
+        ::execl(exe.c_str(), exe.c_str(), "--mcp-http", (char*)nullptr);
+        _exit(127);
+    }
+    m_lnxHttpPid = pid;
+}
+#endif
 }

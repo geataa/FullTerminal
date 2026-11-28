@@ -1,4 +1,11 @@
+#if defined(_WIN32)
 #include <winsock2.h>
+#else
+#include <poll.h>
+#include <sys/socket.h>
+#include <cstdlib>
+#include <cwctype>
+#endif
 #include "database/NativeBackend.h"
 #include <libpq-fe.h>
 
@@ -7,6 +14,7 @@ class PostgresBackend final:public NativeBackend {
     PGconn* db=nullptr;
     std::atomic<bool> cancel=false;
     static bool WaitSocket(int pgSock,bool wantRead,bool wantWrite,int timeoutMs){
+#if defined(_WIN32)
         const SOCKET s=(SOCKET)pgSock;
         if(s==INVALID_SOCKET){Sleep(5);return true;}
         fd_set rfds,wfds,efds;FD_ZERO(&rfds);FD_ZERO(&wfds);FD_ZERO(&efds);
@@ -15,6 +23,11 @@ class PostgresBackend final:public NativeBackend {
         FD_SET(s,&efds);
         timeval tv{timeoutMs/1000,(timeoutMs%1000)*1000};
         return select(0,&rfds,&wfds,&efds,&tv)!=0;
+#else
+        if(pgSock<0){Sleep(5);return true;}
+        pollfd pfd{pgSock,(short)((wantRead?POLLIN:0)|(wantWrite?POLLOUT:0)),0};
+        return ::poll(&pfd,1,timeoutMs)!=0;
+#endif
     }
     void Close() override {if(db)PQfinish(db);db=nullptr;connected=false;transaction=false;}
     Result Error(PGresult* res=nullptr){
@@ -64,7 +77,7 @@ class PostgresBackend final:public NativeBackend {
                     if(keep&&(int)set.rows.size()<limit&&bytes<16*1024*1024){Row row;for(int i=0;i<PQnfields(res);++i){Value v;if(!PQgetisnull(res,0,i)){if(PQftype(res,i)==17){v.binary=true;v.text=L"[BINARY]";}else v=NativeText(PQgetvalue(res,0,i),PQgetlength(res,0,i),bytes);}row.push_back(std::move(v));}set.rows.push_back(std::move(row));}
                     else set.limited=true;
                 }else{
-                    auto count=PQcmdTuples(res);if(count&&*count)set.affected=_strtoi64(count,nullptr,10);
+                    auto count=PQcmdTuples(res);if(count&&*count)set.affected=std::strtoll(count,nullptr,10);
                     if(keep)result.sets.push_back(std::move(set));else result.information=L"Only the first 32 result sets are displayed.";started=false;
                 }
             }else if(status==PGRES_COPY_IN||status==PGRES_COPY_OUT||status==PGRES_COPY_BOTH){

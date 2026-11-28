@@ -3,7 +3,9 @@
 #include "transport/daemon/PipeIo.h"
 #include "mcp/Json.h"
 #include "core/Utf8.h"
+#if defined(_WIN32)
 #include <objbase.h>
+#endif
 #include <cstring>
 
 namespace ft {

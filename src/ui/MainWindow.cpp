@@ -16,6 +16,7 @@ size_t MainWindow::DefaultProfileIndex() const {
     return 0;
 }
 
+#if defined(_WIN32)
 bool MainWindow::Create(HINSTANCE inst, std::wstring* err) {
     m_inst = inst;
 
@@ -152,6 +153,7 @@ LRESULT CALLBACK MainWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM wp, LPARA
     if (self) return self->WndProc(msg, wp, lp);
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+#endif
 
 bool MainWindow::TerminalHasKeyboard() const {
     if (m_view != View::Terminal || m_ui.Focus() != ID_NONE || m_renamingTab ||
@@ -180,6 +182,7 @@ void MainWindow::Toast(const std::wstring& text) {
 
 // --------------------------------------------------------------- mesajlar --
 
+#if defined(_WIN32)
 LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     // Explorer yeniden baslarsa tepsi simgeleri silinir; arka planda/Guake'de
     // calisan bir uygulama icin tek geri donus yolu o simge.
@@ -654,7 +657,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 std::wstring line = (i == m_active) ? L"\u2022 " : L"   ";
                 const std::wstring& bd = m_tabs[i]->profile().badge;
                 if (!bd.empty()) line += L"[" + bd + L"] ";
-                line += Trunc(m_tabs[i]->Title(), 56);
+                line += Trunc(TabTitle(i), 56);
                 items.push_back(MenuEscape(line));
             }
             POINT pm{ (LONG)m_lay.overflow.left, (LONG)m_lay.overflow.bottom };
@@ -1084,6 +1087,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
 
     return DefWindowProcW(m_hwnd, msg, wp, lp);
 }
+#endif // _WIN32
 
 // ------------------------------------------------------------------ akis ---
 
@@ -1707,7 +1711,8 @@ void MainWindow::DrawStatusBar() {
         left = m_toast;
     } else if (t) {
         const ShellProfile& p = t->profile();
-        left = t->Title();
+        const std::wstring tabCustom = (m_active < m_tabs.size()) ? TabCustomTitle(m_active) : L"";
+        left = !tabCustom.empty() ? tabCustom : t->Title();
         if (t->SshPending()) left += L"   · " + t->GetCurrentSshStep();
         if (p.kind == ProfileKind::Wsl && p.wslVersion) left += L"  WSL" + std::to_wstring(p.wslVersion);
         left += L"   " + std::to_wstring(t->screen().Cols()) + L"x" + std::to_wstring(t->screen().Rows());
@@ -1730,9 +1735,14 @@ void MainWindow::DrawStatusBar() {
             left += L"   | [" + std::wstring(TrText(L"Pane: ", L"Panel: ")) + std::to_wstring(m_tabLayouts[m_active]->PaneCount()) + L"]";
             if (m_tabLayouts[m_active]->IsZoomed()) left += L" (Zoom)";
         }
+        if (!t->KubeconfigPath().empty()) {
+            left += L"   | ☸️ " + std::filesystem::path(t->KubeconfigPath()).filename().wstring();
+        }
     }
     if (m_toast.empty() && m_view==View::Terminal && Active() && Active()->Database()) {
-        const auto* db=Active()->Database();left=Active()->Title()+L"  |  "+db::EngineName(db->Connection().engine)+(db->transaction?L"  |  Pending transaction":L"");
+        const auto* db=Active()->Database();
+        const std::wstring dbTitle = (m_active < m_tabs.size()) ? TabTitle(m_active) : Active()->Title();
+        left=dbTitle+L"  |  "+db::EngineName(db->Connection().engine)+(db->transaction?L"  |  Pending transaction":L"");
     }
     m_r.Text(left, D2D1::RectF(L.status.left + padd, L.status.top, L.status.right, L.status.bottom),
              m_toast.empty() ? theme::TextMuted : theme::AcHi(), fs, Renderer::Align::Left, false, true);
@@ -1788,6 +1798,18 @@ void MainWindow::DrawStatusBar() {
                m_fps, m_r.Metrics().family.c_str(), m_cfg.fontPt);
     m_r.Text(buf, D2D1::RectF(L.status.left, L.status.top, opBtn.left - padd, L.status.bottom),
              theme::TextDim, fs, Renderer::Align::Right, false, true);
+
+#if !defined(_WIN32)
+    // Normal (kucultulmus) pencere kipinde sag-alt boyutlandirma tutamagi (resize grip)
+    if (!InQuake() && m_hwnd && !IsZoomed(m_hwnd)) {
+        const float gx = L.status.right - std::floor(3.0f * s);
+        const float gy = L.status.bottom - std::floor(3.0f * s);
+        for (int i = 0; i < 3; ++i) {
+            const float d = std::floor((3.0f + i * 3.5f) * s);
+            m_r.Line(gx - d, gy, gx, gy - d, theme::BorderHi, std::max(1.0f, std::floor(1.0f * s)));
+        }
+    }
+#endif
 }
 
 D2D1_RECT_F MainWindow::ErrorOverlayRect() const {
@@ -1869,6 +1891,9 @@ static ft::json::Value SerializePaneNode(const ft::PaneNode* node) {
             obj["profileKind"] = (int64_t)node->tab->profile().kind;
             obj["profileAccent"] = (int64_t)node->tab->profile().accent;
             obj["wslDistro"] = WideToUtf8(node->tab->profile().wslDistro);
+            if (!node->tab->KubeconfigPath().empty()) {
+                obj["kubeconfig"] = WideToUtf8(node->tab->KubeconfigPath());
+            }
         }
     }
     return obj;
@@ -1877,7 +1902,7 @@ static ft::json::Value SerializePaneNode(const ft::PaneNode* node) {
 bool MainWindow::SaveSession() {
     EnsureSessionTitles();
     if (m_dataDir.empty()) return false;
-    std::wstring path = m_dataDir + L"\\session.json";
+    std::wstring path = m_dataDir + FT_PATH_SEP L"session.json";
     if (!m_cfg.restoreSessions) { DeleteFileW(path.c_str()); return true; }
 
     const bool hasSidebarSftp = (m_sftp && m_sftp->ConnectedHost() != nullptr);
@@ -1907,7 +1932,7 @@ bool MainWindow::SaveSession() {
             tabObj["layout"] = SerializePaneNode(m_tabLayouts[i]->Root());
         }
         if (m_tabs[i]) {
-            tabObj["customTitle"] = WideToUtf8(m_tabs[i]->CustomTitle());
+            tabObj["customTitle"] = WideToUtf8(TabCustomTitle(i));
         }
         tabsArr.push_back(tabObj);
     }
@@ -1915,7 +1940,7 @@ bool MainWindow::SaveSession() {
 
     std::string serialized = root.dump();
     const std::wstring temporary = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-    std::ofstream ofs(temporary, std::ios::trunc | std::ios::binary);
+    std::ofstream ofs(std::filesystem::path(temporary), std::ios::trunc | std::ios::binary);
     if (ofs.is_open()) {
         ofs.write(serialized.data(), serialized.size());
     }
@@ -1929,6 +1954,9 @@ std::shared_ptr<TerminalTab> MainWindow::RestoreTabFromNode(const ft::json::Valu
     std::string type = nodeVal["type"].as_string("terminal");
     std::string customTitle = nodeVal["customTitle"].as_string();
     const std::string sessionId = nodeVal["sessionId"].as_string();
+    K8sManager::Instance().RefreshIfChanged();
+    const std::wstring savedKube = K8sManager::Instance().ResolveKubeconfigPath(
+        Utf8ToWide(nodeVal["kubeconfig"].as_string()));
     if(type=="database") {
         if(!m_dbLoaded){m_dbLoaded=true;db::LoadProfiles(m_dataDir,m_dbProfiles,m_dbError);m_dbDrivers=db::InstalledDrivers();}
         const auto id=Utf8ToWide(nodeVal["databaseProfile"].as_string());
@@ -1979,7 +2007,13 @@ std::shared_ptr<TerminalTab> MainWindow::RestoreTabFromNode(const ft::json::Valu
             if (kind >= 0 && kind <= (int)ProfileKind::Custom) p.kind = (ProfileKind)kind;
             p.accent = (uint32_t)nodeVal["profileAccent"].as_int();
             p.wslDistro = Utf8ToWide(nodeVal["wslDistro"].as_string());
+            if (!savedKube.empty() && type != "ssh") {
+                p.env = K8sManager::Instance().TerminalEnvForPath(savedKube, p.kind == ProfileKind::Wsl);
+            }
             auto tab = std::make_shared<TerminalTab>();
+            if (!savedKube.empty() && type != "ssh") {
+                tab->SetKubeconfigPath(savedKube);
+            }
             if (type == "ssh") {
                 if (const Host* h = m_inv.FindHost(Utf8ToWide(nodeVal["hostId"].as_string()))) tab->SetSshSession(*h);
                 else {
@@ -2084,8 +2118,28 @@ std::shared_ptr<TerminalTab> MainWindow::RestoreTabFromNode(const ft::json::Valu
     if (profIdx >= m_profiles.size()) profIdx = 0;
 
     ShellProfile p = m_profiles.empty() ? ShellProfile{} : m_profiles[profIdx];
-    ApplyK8sEnv(p);
+    const std::string savedBadge = nodeVal["badge"].as_string();
+    if (!savedBadge.empty()) p.badge = Utf8ToWide(savedBadge);
+    if (nodeVal.has("profileAccent") && nodeVal["profileAccent"].as_int() != 0) {
+        p.accent = (uint32_t)nodeVal["profileAccent"].as_int();
+    }
+    if (!pname.empty() && savedBadge == "K8S") {
+        p.name = Utf8ToWide(pname);
+    }
+    if (!savedKube.empty()) {
+        p.env.erase(std::remove_if(p.env.begin(), p.env.end(), [](const auto& kv) {
+            return _wcsicmp(kv.first.c_str(), L"KUBECONFIG") == 0 ||
+                   _wcsicmp(kv.first.c_str(), L"WSLENV") == 0;
+        }), p.env.end());
+        const auto kenv = K8sManager::Instance().TerminalEnvForPath(savedKube, p.kind == ProfileKind::Wsl);
+        p.env.insert(p.env.end(), kenv.begin(), kenv.end());
+    } else {
+        ApplyK8sEnv(p);
+    }
     auto tab = std::make_shared<TerminalTab>();
+    if (!savedKube.empty()) {
+        tab->SetKubeconfigPath(savedKube);
+    }
     std::wstring err;
     tab->Start(p, cols, rows, m_hwnd, WM_PTY_DATA, &err);
     if (!customTitle.empty()) tab->SetCustomTitle(Utf8ToWide(customTitle));
@@ -2116,9 +2170,16 @@ std::unique_ptr<PaneNode> MainWindow::RestorePaneNode(const ft::json::Value& nod
 
 bool MainWindow::RestoreSession() {
     if (!m_cfg.restoreSessions || m_dataDir.empty() || !m_r.Ready()) return false;
-    std::wstring path = m_dataDir + L"\\session.json";
+    std::wstring path = m_dataDir + FT_PATH_SEP L"session.json";
 
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
+#if !defined(_WIN32)
+    if (!ifs.is_open()) {
+        // Eski Linux surumleri dosyayi yanlislikla "<dir>\\session.json" adiyla yaziyordu
+        path = m_dataDir + L"\\session.json";
+        ifs.open(std::filesystem::path(path), std::ios::binary);
+    }
+#endif
     if (!ifs.is_open()) return false;
 
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
@@ -2168,8 +2229,22 @@ bool MainWindow::RestoreSession() {
         auto activeTabInPane = layout->GetFocusedTab();
         if (tabVal.has("customTitle")) {
             std::string ct = tabVal["customTitle"].as_string();
-            if (!ct.empty() && activeTabInPane) {
-                activeTabInPane->SetCustomTitle(Utf8ToWide(ct));
+            if (!ct.empty()) {
+                const std::wstring wct = Utf8ToWide(ct);
+                layout->SetCustomTitle(wct);
+                if (auto primary = layout->GetPrimaryTab()) {
+                    primary->SetCustomTitle(wct);
+                } else if (activeTabInPane) {
+                    activeTabInPane->SetCustomTitle(wct);
+                }
+            }
+        }
+        if (layout->CustomTitle().empty()) {
+            for (const auto& paneTab : layout->GetAllTabs()) {
+                if (paneTab && !paneTab->CustomTitle().empty()) {
+                    layout->SetCustomTitle(paneTab->CustomTitle());
+                    break;
+                }
             }
         }
 
@@ -2220,6 +2295,60 @@ TerminalTab* MainWindow::Active() {
     return nullptr;
 }
 
+std::wstring MainWindow::TabCustomTitle(size_t tabIdx) const {
+    if (tabIdx < m_tabLayouts.size() && m_tabLayouts[tabIdx]) {
+        if (!m_tabLayouts[tabIdx]->CustomTitle().empty()) {
+            return m_tabLayouts[tabIdx]->CustomTitle();
+        }
+        for (const auto& paneTab : m_tabLayouts[tabIdx]->GetAllTabs()) {
+            if (paneTab && !paneTab->CustomTitle().empty()) {
+                return paneTab->CustomTitle();
+            }
+        }
+    }
+    if (tabIdx < m_tabs.size() && m_tabs[tabIdx]) {
+        return m_tabs[tabIdx]->CustomTitle();
+    }
+    return L"";
+}
+
+std::wstring MainWindow::TabTitle(size_t tabIdx) const {
+    const std::wstring custom = TabCustomTitle(tabIdx);
+    if (!custom.empty()) return custom;
+    if (tabIdx < m_tabLayouts.size() && m_tabLayouts[tabIdx]) {
+        if (auto primary = m_tabLayouts[tabIdx]->GetPrimaryTab()) {
+            return primary->Title();
+        }
+        if (auto focused = m_tabLayouts[tabIdx]->GetFocusedTab()) {
+            return focused->Title();
+        }
+    }
+    if (tabIdx < m_tabs.size() && m_tabs[tabIdx]) {
+        return m_tabs[tabIdx]->Title();
+    }
+    return L"Terminal";
+}
+
+void MainWindow::SetTabCustomTitle(size_t tabIdx, const std::wstring& title) {
+    if (tabIdx < m_tabLayouts.size() && m_tabLayouts[tabIdx]) {
+        m_tabLayouts[tabIdx]->SetCustomTitle(title);
+        for (auto& paneTab : m_tabLayouts[tabIdx]->GetAllTabs()) {
+            if (paneTab) paneTab->SetCustomTitle(L"");
+        }
+        if (!title.empty()) {
+            if (auto primary = m_tabLayouts[tabIdx]->GetPrimaryTab()) {
+                primary->SetCustomTitle(title);
+            } else if (tabIdx < m_tabs.size() && m_tabs[tabIdx]) {
+                m_tabs[tabIdx]->SetCustomTitle(title);
+            }
+        }
+        return;
+    }
+    if (tabIdx < m_tabs.size() && m_tabs[tabIdx]) {
+        m_tabs[tabIdx]->SetCustomTitle(title);
+    }
+}
+
 void MainWindow::EnsureSessionTitles() {
     std::vector<TerminalTab*> sessions;
     auto add = [&](TerminalTab* tab) {
@@ -2232,6 +2361,11 @@ void MainWindow::EnsureSessionTitles() {
     // Reserve both the automatic name and user overrides, including hidden split
     // panes. Closing or selecting a session must never renumber existing names.
     std::vector<std::wstring> used;
+    for (const auto& layout : m_tabLayouts) {
+        if (layout && !layout->CustomTitle().empty()) {
+            used.push_back(layout->CustomTitle());
+        }
+    }
     for (const auto* tab : sessions) {
         if (!tab->AutoTitle().empty()) used.push_back(tab->AutoTitle());
         if (!tab->CustomTitle().empty()) used.push_back(tab->CustomTitle());
@@ -2310,12 +2444,17 @@ void MainWindow::NewSftpTab(const Host* host) {
 
 bool MainWindow::NewK8sTab() {
     if (!m_r.Ready()) return false;
+    K8sManager::Instance().RefreshIfChanged();
     size_t defProf = DefaultProfileIndex();
     if (defProf >= m_profiles.size()) defProf = 0;
     ShellProfile p = m_profiles.empty() ? ShellProfile{} : m_profiles[defProf];
     p.badge = L"K8S";
     p.accent = 0x326CE5;
 
+    p.env.erase(std::remove_if(p.env.begin(), p.env.end(), [](const auto& kv) {
+        return _wcsicmp(kv.first.c_str(), L"KUBECONFIG") == 0 ||
+               _wcsicmp(kv.first.c_str(), L"WSLENV") == 0;
+    }), p.env.end());
     const auto env = K8sManager::Instance().TerminalEnv(p.kind == ProfileKind::Wsl);
     p.env.insert(p.env.end(), env.begin(), env.end());
 
@@ -2352,10 +2491,132 @@ bool MainWindow::NewK8sTab() {
 }
 
 bool MainWindow::ApplyK8sEnv(ShellProfile& p) const {
+    K8sManager::Instance().RefreshIfChanged();
+    p.env.erase(std::remove_if(p.env.begin(), p.env.end(), [](const auto& kv) {
+        return _wcsicmp(kv.first.c_str(), L"KUBECONFIG") == 0 ||
+               _wcsicmp(kv.first.c_str(), L"WSLENV") == 0;
+    }), p.env.end());
     if (!m_cfg.k8sAutoEnv) return false;
     const auto env = K8sManager::Instance().TerminalEnv(p.kind == ProfileKind::Wsl);
     if (env.empty()) return false;
     p.env.insert(p.env.end(), env.begin(), env.end());
+    return true;
+}
+
+size_t MainWindow::ExportKubeconfigToTerminals(bool onlyActiveTab, bool onlyIdlePrompt, const std::wstring& explicitPath) {
+    K8sManager& km = K8sManager::Instance();
+    km.RefreshIfChanged();
+    if (km.KubeconfigCount() == 0 && explicitPath.empty()) return 0;
+
+    std::wstring targetPath = km.ResolveKubeconfigPath(explicitPath);
+    if (targetPath.empty() && onlyActiveTab && Active() && !Active()->KubeconfigPath().empty()) {
+        targetPath = km.ResolveKubeconfigPath(Active()->KubeconfigPath());
+    }
+    if (targetPath.empty()) {
+        targetPath = km.KubeconfigEnvValue(false);
+    }
+    if (targetPath.empty()) return 0;
+
+    auto isEligibleLocalShell = [](TerminalTab* tab, bool requireIdlePrompt) -> bool {
+        if (!tab || !tab->Alive() || tab->IsSftp() || tab->IsDatabase()) return false;
+        if (!tab->GetSshHost().address.empty()) return false;
+        const ShellProfile& sp = tab->profile();
+        if (sp.id.rfind(L"host:", 0) == 0 || sp.id.rfind(L"k8s:", 0) == 0 || sp.badge == L"DKR") return false;
+        if (tab->screen().IsAltBuffer()) return false;
+
+        if (requireIdlePrompt) {
+            const Screen& sc = tab->screen();
+            const int cx = sc.CursorX();
+            const int cy = sc.CursorY();
+            if (cx <= 0 || cy < 0 || cy >= sc.Rows()) return false;
+            const std::string after = sc.TextInRange(cx, cy, std::max(cx, sc.Cols() - 1), cy);
+            for (char ch : after) {
+                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') return false;
+            }
+            const std::string prevCell = sc.TextInRange(cx - 1, cy, cx - 1, cy);
+            if (prevCell != " ") return false;
+            std::string line = sc.CursorLineText();
+            while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
+            if (line.empty()) return false;
+            const char last = line.back();
+            const bool stdPrompt = (last == '$' || last == '#' || last == '%' || last == '>');
+            const bool utfPrompt = (line.size() >= 3 &&
+                line.compare(line.size() - 3, 3, "\xe2\x9d\xaf") == 0); // ❯
+            if (!stdPrompt && !utfPrompt) return false;
+        }
+        return true;
+    };
+
+    std::vector<TerminalTab*> targets;
+    if (onlyActiveTab) {
+        if (m_broadcastMode && m_active < m_tabLayouts.size() && m_tabLayouts[m_active]) {
+            for (const auto& t : m_tabLayouts[m_active]->GetAllTabs()) {
+                if (isEligibleLocalShell(t.get(), onlyIdlePrompt)) targets.push_back(t.get());
+            }
+        } else if (auto* cur = Active(); isEligibleLocalShell(cur, onlyIdlePrompt)) {
+            targets.push_back(cur);
+        }
+    } else {
+        for (const auto& layout : m_tabLayouts) {
+            if (!layout) continue;
+            for (const auto& t : layout->GetAllTabs()) {
+                if (t && isEligibleLocalShell(t.get(), onlyIdlePrompt) &&
+                    std::find(targets.begin(), targets.end(), t.get()) == targets.end()) {
+                    targets.push_back(t.get());
+                }
+            }
+        }
+    }
+
+    size_t sent = 0;
+    for (TerminalTab* tab : targets) {
+        const bool fish = (tab->profile().kind == ProfileKind::Fish);
+        const std::string cmd = K8sManager::ShellExportCommandForPath(targetPath, fish);
+        if (cmd.empty()) continue;
+        tab->SetKubeconfigPath(targetPath);
+        tab->Write(cmd + "\n");
+        tab->screen().ScrollViewToBottom();
+        ++sent;
+    }
+    if (sent > 0) {
+        SaveSession();
+        m_dirty = true;
+    }
+    return sent;
+}
+
+bool MainWindow::ImportYamlViaDialog() {
+    std::vector<std::wstring> files;
+    if (!PickYamlFiles(m_hwnd, files) || files.empty()) return false;
+
+    size_t okCount = 0;
+    std::wstring lastErr;
+    for (const auto& f : files) {
+        std::wstring ierr;
+        if (K8sManager::Instance().ImportYamlFile(f, &ierr)) {
+            ++okCount;
+        } else if (!ierr.empty()) {
+            lastErr = ierr;
+        }
+    }
+
+    if (okCount == 0) {
+        Toast(std::wstring(TrText(L"Failed to import YAML: ", L"YAML içe aktarılamadı: ")) +
+              (lastErr.empty() ? std::wstring(TrText(L"no valid resources or kubeconfig", L"geçerli kaynak veya kubeconfig yok")) : lastErr));
+        m_dirty = true;
+        return false;
+    }
+
+    RefreshHubNodes();
+    const std::wstring ctx = K8sManager::Instance().KubeContextSummary();
+    std::wstring msg = (okCount > 1)
+        ? (std::to_wstring(okCount) + L" " + TrText(L"YAML files imported", L"YAML dosyası eklendi"))
+        : std::wstring(TrText(L"YAML file imported", L"YAML dosyası eklendi"));
+    if (!ctx.empty()) {
+        msg += L"  |  " + ctx;
+    }
+    Toast(msg);
+    m_dirty = true;
     return true;
 }
 
@@ -2701,8 +2962,10 @@ void MainWindow::SplitActiveTab(ft::SplitDirection dir) {
     ShellProfile p;
     Host sshHost;
     bool isSsh = false;
+    std::wstring inheritedKube;
     if (auto* cur = Active()) {
         p = cur->profile();
+        inheritedKube = cur->KubeconfigPath();
         if (!cur->GetSshHost().address.empty()) {
             sshHost = cur->GetSshHost();
             isSsh = true;
@@ -2713,11 +2976,31 @@ void MainWindow::SplitActiveTab(ft::SplitDirection dir) {
         return;
     }
 
+    if (!isSsh && p.id.rfind(L"host:", 0) != 0) {
+        K8sManager::Instance().RefreshIfChanged();
+        const std::wstring resolvedKube = K8sManager::Instance().ResolveKubeconfigPath(inheritedKube);
+        if (!resolvedKube.empty()) {
+            p.env.erase(std::remove_if(p.env.begin(), p.env.end(), [](const auto& kv) {
+                return _wcsicmp(kv.first.c_str(), L"KUBECONFIG") == 0 ||
+                       _wcsicmp(kv.first.c_str(), L"WSLENV") == 0;
+            }), p.env.end());
+            const auto kenv = K8sManager::Instance().TerminalEnvForPath(resolvedKube, p.kind == ProfileKind::Wsl);
+            p.env.insert(p.env.end(), kenv.begin(), kenv.end());
+            inheritedKube = resolvedKube;
+        } else {
+            inheritedKube.clear();
+            ApplyK8sEnv(p);
+        }
+    }
+
     const FontMetrics& fm = m_r.Metrics();
     const int cols = std::max(8, (int)((m_lay.term.right - m_lay.term.left) / (fm.cellW * 2)));
     const int rows = std::max(2, (int)((m_lay.term.bottom - m_lay.term.top) / (fm.cellH * 2)));
 
     auto newTab = std::make_shared<TerminalTab>();
+    if (!inheritedKube.empty() && !isSsh) {
+        newTab->SetKubeconfigPath(inheritedKube);
+    }
     if (isSsh) {
         newTab->SetSshSession(sshHost);
     }
@@ -2731,6 +3014,12 @@ void MainWindow::SplitActiveTab(ft::SplitDirection dir) {
         newTab->SetAutoPassword(sshHost.password, TrimWs(sshHost.username), TrimWs(sshHost.address));
     }
 
+    if (m_tabLayouts[m_active]->CustomTitle().empty()) {
+        const std::wstring existingCustom = TabCustomTitle(m_active);
+        if (!existingCustom.empty()) {
+            m_tabLayouts[m_active]->SetCustomTitle(existingCustom);
+        }
+    }
     m_tabLayouts[m_active]->SplitActive(dir, newTab);
     m_tabs[m_active] = m_tabLayouts[m_active]->GetFocusedTab();
 
@@ -2855,6 +3144,14 @@ void MainWindow::ShowProfileMenu(POINT screenPt) {
         for (size_t i = 0; i < dockerNodes.size(); ++i) {
             add(L"🐳  Docker: " + Utf8ToWide(dockerNodes[i].name), ActDocker, i);
         }
+    }
+
+    // 5. Kubernetes Kubeconfig Terminali
+    K8sManager::Instance().RefreshIfChanged();
+    if (K8sManager::Instance().KubeconfigCount() > 0) {
+        add(L"---", ActNone);
+        const std::wstring ctx = K8sManager::Instance().KubeContextSummary();
+        add(L"☸️  Kubernetes Shell" + (ctx.empty() ? std::wstring() : (L" (" + ctx + L")")), ActK8s, 0);
     }
 
     // 6. Sistemler & Hub
@@ -3000,12 +3297,79 @@ void MainWindow::ShowTerminalContextMenu(POINT screenPt) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         const std::wstring snipMenuTitle = Tr(Msg::MenuSnippetsK8s);
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)snipMenu, snipMenuTitle.c_str());
+    } else {
+        DestroyMenu(snipMenu);
+    }
+
+    // Kubernetes Kubeconfig alt menüsü (yerel terminaller için anlık export & küme değişimi)
+    K8sManager::Instance().RefreshIfChanged();
+    const auto& k8sConfigs = K8sManager::Instance().Kubeconfigs();
+    const bool isLocalTerm = Active() && !Active()->IsSftp() && !Active()->IsDatabase() &&
+                             Active()->GetSshHost().address.empty() &&
+                             Active()->profile().id.rfind(L"host:", 0) != 0;
+    std::wstring activeTabKube;
+    if (isLocalTerm) {
+        activeTabKube = K8sManager::Instance().ResolveKubeconfigPath(Active()->KubeconfigPath());
+        if (activeTabKube.empty() && !k8sConfigs.empty() && m_cfg.k8sAutoEnv) {
+            activeTabKube = k8sConfigs[0].path;
+        }
+        HMENU k8sMenu = CreatePopupMenu();
+        const std::wstring addYamlLbl = TrText(L"+ Add YAML / Kubeconfig File...", L"+ YAML / Kubeconfig Dosyası Ekle...");
+        if (!k8sConfigs.empty()) {
+            const std::wstring expActiveLbl = TrText(L"📤 Export Active KUBECONFIG Here", L"📤 Aktif KUBECONFIG'i Bu Terminale Export Et");
+            AppendMenuW(k8sMenu, MF_STRING, 4000, expActiveLbl.c_str());
+            AppendMenuW(k8sMenu, MF_SEPARATOR, 0, nullptr);
+            for (size_t ki = 0; ki < k8sConfigs.size(); ++ki) {
+                const auto& kc = k8sConfigs[ki];
+                std::wstring fname = std::filesystem::path(kc.path).filename().wstring();
+                std::wstring curCtx = kc.currentContext.empty() ? L"default" : Utf8ToWide(kc.currentContext);
+                std::wstring itemLbl = fname + L"  [" + curCtx + L"]";
+                const bool checked = !activeTabKube.empty()
+                    ? (_wcsicmp(kc.path.c_str(), activeTabKube.c_str()) == 0)
+                    : (ki == 0);
+                AppendMenuW(k8sMenu, MF_STRING | (checked ? MF_CHECKED : 0), 4100 + ki, MenuEscape(itemLbl).c_str());
+            }
+            AppendMenuW(k8sMenu, MF_SEPARATOR, 0, nullptr);
+        }
+        AppendMenuW(k8sMenu, MF_STRING, 4001, addYamlLbl.c_str());
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)k8sMenu, L"☸️ Kubernetes (KUBECONFIG)");
     }
 
     SetForegroundWindow(m_hwnd);
     const int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
                                           screenPt.x, screenPt.y, m_hwnd, nullptr);
     DestroyMenu(menu);
+
+    if (cmd == 4000) {
+        const std::wstring target = !activeTabKube.empty() ? activeTabKube : K8sManager::Instance().KubeconfigEnvValue(false);
+        const size_t n = ExportKubeconfigToTerminals(true, false, target);
+        if (n > 0) {
+            Toast(std::wstring(TrText(L"KUBECONFIG exported: ", L"KUBECONFIG terminale aktarıldı: ")) +
+                  K8sManager::Instance().KubeContextSummaryForPath(target));
+        } else {
+            Toast(TrText(L"Cannot export while alternate screen (vim/htop) is active",
+                         L"Tam ekran uygulama (vim/htop) açıkken export yapılamaz"));
+        }
+        return;
+    }
+    if (cmd == 4001) {
+        ImportYamlViaDialog();
+        return;
+    }
+    if (cmd >= 4100 && cmd < 5000) {
+        const size_t ki = (size_t)(cmd - 4100);
+        if (ki < k8sConfigs.size()) {
+            const std::wstring chosenPath = k8sConfigs[ki].path;
+            K8sManager::Instance().SetActiveKubeconfig(ki);
+            const size_t n = ExportKubeconfigToTerminals(true, false, chosenPath);
+            const std::wstring ctx = K8sManager::Instance().KubeContextSummaryForPath(chosenPath);
+            Toast((n > 0 ? TrText(L"Active cluster exported: ", L"Aktif küme terminale export edildi: ")
+                         : TrText(L"Active cluster selected: ", L"Aktif küme seçildi: ")) + ctx);
+            m_dirty = true;
+        }
+        return;
+    }
 
     if (cmd >= 5000) {
         size_t snpIdx = (size_t)(cmd - 5000) / 2;
@@ -3014,7 +3378,7 @@ void MainWindow::ShowTerminalContextMenu(POINT screenPt) {
             const auto& snp = allSnippets[snpIdx];
             if (subCmd == 1 && snp.isYaml) {
                 std::wstring outPath;
-                if (m_snippets.ExportYaml(snp, m_dataDir + L"\\k8s", outPath)) {
+                if (m_snippets.ExportYaml(snp, m_dataDir + FT_PATH_SEP L"k8s", outPath)) {
                     Toast(std::wstring(TrText(L"YAML exported: ", L"YAML dışa aktarıldı: ")) + outPath);
                 } else {
                     Toast(TrText(L"YAML export failed", L"YAML aktarımı başarısız"));
@@ -3075,7 +3439,8 @@ void MainWindow::StartRenameTab(size_t tabIdx) {
     if (tabIdx >= m_tabs.size() || !m_tabs[tabIdx]) return;
     m_renamingTab = true;
     m_renameTabIdx = tabIdx;
-    m_renameTabText = m_tabs[tabIdx]->CustomTitle().empty() ? m_tabs[tabIdx]->Title() : m_tabs[tabIdx]->CustomTitle();
+    const std::wstring ct = TabCustomTitle(tabIdx);
+    m_renameTabText = ct.empty() ? TabTitle(tabIdx) : ct;
     m_ui.SetFocus(ID_TAB_RENAME);
     m_ui.SelectAll();
     m_in.clicked = false;
@@ -3099,7 +3464,7 @@ void MainWindow::ShowTabContextMenu(size_t tabIdx, POINT screenPt) {
 
     AppendMenuW(menu, MF_STRING, CmdRename, Tr(Msg::MenuRenameTab));
     AppendMenuW(menu, MF_STRING, CmdCopyTitle, Tr(Msg::MenuCopyTabTitle));
-    if (!m_tabs[tabIdx]->CustomTitle().empty()) {
+    if (!TabCustomTitle(tabIdx).empty()) {
         AppendMenuW(menu, MF_STRING, CmdResetTitle, Tr(Msg::MenuResetTabTitle));
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -3122,11 +3487,12 @@ void MainWindow::ShowTabContextMenu(size_t tabIdx, POINT screenPt) {
         StartRenameTab(tabIdx);
         break;
     case CmdCopyTitle:
-        ClipboardSetText(m_hwnd, m_tabs[tabIdx]->Title());
+        ClipboardSetText(m_hwnd, TabTitle(tabIdx));
         Toast(Tr(Msg::ToastCopied));
         break;
     case CmdResetTitle:
-        m_tabs[tabIdx]->SetCustomTitle(L"");
+        SetTabCustomTitle(tabIdx, L"");
+        SaveSession();
         Toast(Tr(Msg::ToastTabReset));
         m_dirty = true;
         break;
@@ -3172,7 +3538,7 @@ void MainWindow::OpenRemoteFile(const std::wstring& remoteFileName) {
     GetTempPathW(MAX_PATH, tempDir);
     std::wstring destDir = std::wstring(tempDir) + L"FullTerminal_preview";
     CreateDirectoryW(destDir.c_str(), nullptr);
-    std::wstring destFile = destDir + L"\\" + remoteFileName;
+    std::wstring destFile = destDir + FT_PATH_SEP + remoteFileName;
 
     Toast(std::wstring(TrText(L"Downloading and opening file: ", L"Dosya indiriliyor ve açılıyor: ")) + remoteFileName);
     std::wstring error;
@@ -3316,7 +3682,7 @@ void MainWindow::ShowSftpContextMenu(POINT screenPt, int clientX, int clientY) {
             p = (base.empty() || base == L"/") ? (L"/" + selItem) : (base + L"/" + selItem);
         } else {
             std::wstring base = sftp->LocalPath();
-            if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base += L'\\';
+            if (!base.empty() && base.back() != L'\\' && base.back() != L'/') base += FT_PATH_SEP;
             p = base + selItem;
         }
         ClipboardSetText(m_hwnd, p);
@@ -3503,7 +3869,7 @@ bool MainWindow::HandleSftpKey(WPARAM vk, bool ctrl, bool shift) {
             OpenRemoteFile(it->name);
         } else {
             std::wstring fullPath = sftp->LocalPath();
-            if (!fullPath.empty() && fullPath.back() != L'\\') fullPath += L'\\';
+            if (!fullPath.empty() && fullPath.back() != L'\\' && fullPath.back() != L'/') fullPath += FT_PATH_SEP;
             fullPath += it->name;
             ShellExecuteW(nullptr, L"open", fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
@@ -3567,7 +3933,7 @@ void MainWindow::PickAndUploadExternalFiles(SftpController* sftp) {
         selected.push_back(std::move(first));
     } else {
         std::wstring dir = std::move(first);
-        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+        if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += FT_PATH_SEP;
         while (*p != L'\0') {
             std::wstring name(p);
             selected.push_back(dir + name);
@@ -3623,7 +3989,7 @@ void MainWindow::OnFilesDropped(const std::vector<std::wstring>& files, POINT pt
         if (dot == std::wstring::npos) return false;
         std::wstring ext = fname.substr(dot);
         for (auto& c : ext) c = (wchar_t)towlower(c);
-        return ext == L".yaml" || ext == L".yml";
+        return ext == L".yaml" || ext == L".yml" || ext == L".kubeconfig" || ext == L".conf";
     };
 
     bool anyYaml = false;
@@ -3654,11 +4020,25 @@ void MainWindow::OnFilesDropped(const std::vector<std::wstring>& files, POINT pt
             for (size_t i = 0; i < files.size(); ++i) {
                 if (i > 0) textToPaste += " ";
                 std::string u8 = WideToUtf8(files[i]);
+#if defined(_WIN32)
                 if (u8.find(' ') != std::string::npos) {
                     textToPaste += "\"" + u8 + "\"";
                 } else {
                     textToPaste += u8;
                 }
+#else
+                // POSIX kabuk: bosluk, $, `, ", ', *, ? ... iceren yol tek tirnakla korunur
+                if (u8.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._-+,:@%") != std::string::npos) {
+                    std::string q = "'";
+                    for (char c : u8) {
+                        if (c == '\'') q += "'\\''";
+                        else q += c;
+                    }
+                    textToPaste += q + "'";
+                } else {
+                    textToPaste += u8;
+                }
+#endif
             }
             if (m_broadcastMode) {
                 BroadcastInput(textToPaste);
@@ -3720,7 +4100,7 @@ void MainWindow::DrawRenameTabModal() {
     // Sıfırla Butonu
     if (m_ui.Button(9881, D2D1::RectF(dx + 16 * s, dy + std::floor(96 * s), std::min(cancelLeft - std::floor(8 * s), dx + 16 * s + resetW), dy + std::floor(128 * s)), Tr(Msg::ActionReset))) {
         if (m_renameTabIdx < m_tabs.size() && m_tabs[m_renameTabIdx]) {
-            m_tabs[m_renameTabIdx]->SetCustomTitle(L"");
+            SetTabCustomTitle(m_renameTabIdx, L"");
             Toast(Tr(Msg::ToastTabReset));
             SaveSession();
         }
@@ -3733,7 +4113,7 @@ void MainWindow::DrawRenameTabModal() {
     // Kaydet Butonu
     if (m_ui.Button(9882, D2D1::RectF(saveLeft, dy + std::floor(96 * s), dx + dw - 16 * s, dy + std::floor(128 * s)), Tr(Msg::ActionSave), true)) {
         if (m_renameTabIdx < m_tabs.size() && m_tabs[m_renameTabIdx]) {
-            m_tabs[m_renameTabIdx]->SetCustomTitle(m_renameTabText);
+            SetTabCustomTitle(m_renameTabIdx, m_renameTabText);
             Toast(Tr(Msg::ToastTabSaved));
             SaveSession();
         }
@@ -3779,6 +4159,11 @@ void MainWindow::RemoveTrayIcon() {
 
 void MainWindow::HideToTray() {
     AddTrayIcon();
+#if !defined(_WIN32)
+    // Tepsi yoneticisi yoksa (orn. eklentisiz GNOME) pencere geri getirilemez sekilde
+    // kaybolmasin: gorev cubuguna kucult.
+    if (!m_trayVisible) { ShowWindow(m_hwnd, SW_MINIMIZE); return; }
+#endif
     ShowWindow(m_hwnd, SW_HIDE);
 }
 
@@ -3893,7 +4278,7 @@ void MainWindow::OnKeyDown(WPARAM vk, bool alt) {
         if (vk == VK_RETURN) {
             if (!m_in.chars.empty()) Render();
             if (m_renameTabIdx < m_tabs.size() && m_tabs[m_renameTabIdx]) {
-                m_tabs[m_renameTabIdx]->SetCustomTitle(m_renameTabText);
+                SetTabCustomTitle(m_renameTabIdx, m_renameTabText);
                 Toast(Tr(Msg::ToastTabSaved));
                 SaveSession();
             }
@@ -4202,12 +4587,39 @@ void MainWindow::OnKeyDown(WPARAM vk, bool alt) {
         return;
     }
 
-    if (shift && vk == VK_INSERT) { PasteClipboard(); return; }
+    if (ctrl && !shift && !alt && vk == VK_INSERT) { m_swallowChar = true; CopySelection(); return; }
+    if (shift && !ctrl && !alt && vk == VK_INSERT) { m_swallowChar = true; PasteClipboard(); return; }
+
+    // Standart terminal yazi tipi yakinlastirma kisayollari: Ctrl++ / Ctrl+- / Ctrl+0
+    if (ctrl && !alt) {
+        const bool zoomIn  = (vk == VK_ADD || vk == 0xBB);
+        const bool zoomOut = (vk == VK_SUBTRACT || (vk == 0xBD && !shift));
+        const bool zoomRst = ((vk == '0' || vk == VK_NUMPAD0) && !shift);
+        if (zoomIn || zoomOut || zoomRst) {
+            m_swallowChar = true;
+            const float pt0 = m_cfg.fontPt;
+            if (zoomRst)      m_cfg.fontPt = 11.0f;
+            else if (zoomIn)  m_cfg.fontPt = std::clamp(m_cfg.fontPt + 1.0f, 6.0f, 32.0f);
+            else if (zoomOut) m_cfg.fontPt = std::clamp(m_cfg.fontPt - 1.0f, 6.0f, 32.0f);
+            if (m_cfg.fontPt != pt0) {
+                m_r.SetFontSizePt(m_cfg.fontPt);
+                SyncGridToArea();
+                m_cfg.Save(m_dataDir);
+                m_dirty = true;
+            }
+            return;
+        }
+    }
+
     // Alternatif ekranda scrollback yok: ana ekran gecmisi uygulamanin
     // ustune binmesin, tus uygulamaya gitsin (asagidaki CSI 5;2~ / 6;2~).
     const bool altScreen = Active() && Active()->screen().IsAltBuffer();
-    if (shift && vk == VK_PRIOR && !altScreen) { if (auto* t = Active()) { t->screen().ScrollViewLines(t->screen().Rows() - 1); m_dirty = true; } return; }
-    if (shift && vk == VK_NEXT && !altScreen)  { if (auto* t = Active()) { t->screen().ScrollViewLines(-(t->screen().Rows() - 1)); m_dirty = true; } return; }
+    if (shift && !ctrl && !alt && !altScreen) {
+        if (vk == VK_PRIOR) { if (auto* t = Active()) { t->screen().ScrollViewLines(t->screen().Rows() - 1); m_dirty = true; } return; }
+        if (vk == VK_NEXT)  { if (auto* t = Active()) { t->screen().ScrollViewLines(-(t->screen().Rows() - 1)); m_dirty = true; } return; }
+        if (vk == VK_HOME)  { if (auto* t = Active()) { t->screen().ScrollViewLines(1000000); m_dirty = true; } return; }
+        if (vk == VK_END)   { if (auto* t = Active()) { t->screen().ScrollViewToBottom(); m_dirty = true; } return; }
+    }
 
     auto* t = Active();
     if (!t) return;
@@ -4230,21 +4642,32 @@ void MainWindow::OnKeyDown(WPARAM vk, bool alt) {
     case VK_DOWN:  seq = CsiFinal('B', mods, app); break;
     case VK_RIGHT: seq = CsiFinal('C', mods, app); break;
     case VK_LEFT:  seq = CsiFinal('D', mods, app); break;
-    case VK_HOME:  seq = CsiFinal('H', mods, false); break;
-    case VK_END:   seq = CsiFinal('F', mods, false); break;
+    case VK_HOME:  seq = CsiFinal('H', mods, app); break;
+    case VK_END:   seq = CsiFinal('F', mods, app); break;
     case VK_PRIOR: seq = CsiTilde(5, mods); break;
     case VK_NEXT:  seq = CsiTilde(6, mods); break;
     case VK_INSERT:seq = CsiTilde(2, mods); break;
     case VK_DELETE:seq = CsiTilde(3, mods); break;
     case VK_BACK:
+#if defined(_WIN32)
         seq = ctrl ? std::string("\x08") : std::string("\x7f");
         if (alt) seq.insert(0, "\x1b");   // Alt+Backspace: kelime sil (Meta-DEL)
+#else
+        // Linux (bash/readline, zsh, fish): Ctrl+Backspace ve Alt+Backspace onceki kelimeyi siler (\x1b\x7f = backward-kill-word)
+        seq = (ctrl || alt) ? std::string("\x1b\x7f") : std::string("\x7f");
+#endif
         break;
     case VK_TAB:   if (shift) seq = "\x1b[Z"; break;
     case VK_SPACE:
         // Ctrl+Space = NUL (PSReadLine MenuComplete, emacs set-mark).
         // AltGr (Ctrl+Alt) bosluk uretiyorsa dokunulmaz.
         if (ctrl && !alt && !(GetKeyState(VK_MENU) & 0x8000)) seq.assign(1, '\0');
+        break;
+    case '2':
+        if (ctrl && !shift && !alt && !(GetKeyState(VK_MENU) & 0x8000)) seq.assign(1, '\0');
+        break;
+    case 0xBF: // VK_OEM_2 ('/'): Ctrl+/ = 0x1F (^_, bash/zsh undo)
+        if (ctrl && !alt && !(GetKeyState(VK_MENU) & 0x8000)) seq.assign(1, '\x1f');
         break;
     case VK_F1: case VK_F2: case VK_F3: case VK_F4: {
         const char f = (char)('P' + (vk - VK_F1));

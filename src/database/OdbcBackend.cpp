@@ -1,7 +1,11 @@
 #include "database/Database.h"
 #include "database/SqlSyntax.h"
+#if defined(_WIN32)
 #include <sql.h>
 #include <sqlext.h>
+#else
+#include "database/OdbcLinux.h" // unixODBC, calisma zamaninda yuklenir
+#endif
 #include <algorithm>
 #include <cwctype>
 

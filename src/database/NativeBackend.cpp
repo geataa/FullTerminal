@@ -1,16 +1,25 @@
 #include "database/NativeBackend.h"
 #include "database/SqlSyntax.h"
 #include <stdexcept>
+#if defined(_WIN32)
 #include <wincrypt.h>
+#endif
 #include <filesystem>
 #include <fstream>
 
 namespace ft::db {
-WindowsTrustBundle::~WindowsTrustBundle(){if(!path.empty())DeleteFileW(path.c_str());}
+WindowsTrustBundle::~WindowsTrustBundle(){
+#if defined(_WIN32)
+    if(ownsFile&&!path.empty())DeleteFileW(path.c_str());
+#else
+    if(ownsFile&&!path.empty()){std::error_code ec;std::filesystem::remove(std::filesystem::path(path),ec);}
+#endif
+}
 std::wstring WindowsTrustBundle::Create(){
+#if defined(_WIN32)
     wchar_t temp[MAX_PATH+1]{},file[MAX_PATH+1]{};
     if(!GetTempPathW(MAX_PATH,temp)||!GetTempFileNameW(temp,L"ftc",0,file))return {};
-    path=file;std::ofstream out(std::filesystem::path(path),std::ios::binary);
+    path=file;ownsFile=true;std::ofstream out(std::filesystem::path(path),std::ios::binary);
     HCERTSTORE store=CertOpenSystemStoreW(0,L"ROOT");if(!store)return {};
     PCCERT_CONTEXT cert=nullptr;size_t count=0;
     while((cert=CertEnumCertificatesInStore(store,cert))){DWORD n=0;
@@ -18,6 +27,25 @@ std::wstring WindowsTrustBundle::Create(){
             std::string text(n,0);if(CryptBinaryToStringA(cert->pbCertEncoded,cert->cbCertEncoded,CRYPT_STRING_BASE64HEADER,text.data(),&n)){while(!text.empty()&&!text.back())text.pop_back();out<<text;++count;}
         }
     }CertCloseStore(store,0);out.close();return count&&!out.fail()?path:L"";
+#else
+    ownsFile=false;
+    if(const char* envCa=getenv("SSL_CERT_FILE");envCa&&*envCa){
+        std::error_code ec;
+        if(std::filesystem::is_regular_file(envCa,ec))return Utf8ToWide(envCa);
+    }
+    static const char* const kPaths[]={
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/cert.pem"
+    };
+    for(const char* p:kPaths){
+        std::error_code ec;
+        if(std::filesystem::is_regular_file(p,ec))return Utf8ToWide(p);
+    }
+    return {};
+#endif
 }
 bool NativeEngine(Engine e){return e==Engine::PostgreSQL||e==Engine::MySQL||e==Engine::SqlServer;}
 Result NativeError(const wchar_t* message){Result r;r.error=message;return r;}

@@ -1,5 +1,5 @@
 #pragma once
-#include <windows.h>
+#include "core/Platform.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>

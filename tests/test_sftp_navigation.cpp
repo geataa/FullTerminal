@@ -1,7 +1,9 @@
 #include "model/SftpModel.h"
 #include "core/ShellProfiles.h"
 #include "core/Utf8.h"
+#if defined(_WIN32)
 #include <windows.h>
+#endif
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -61,12 +63,17 @@ struct LocalProtocolRemote : RemoteSftpFileSystem {
         return code;
     }
     std::wstring BuildSftpCommand() const override {
+#if defined(_WIN32)
         wchar_t shortServer[32768]{};
         assert(GetShortPathNameW(L"C:\\Program Files\\Git\\usr\\lib\\ssh\\sftp-server.exe", shortServer, 32768));
         return L"\"" + FindSftpExe() + L"\" -D \"" + shortServer + L"\"";
+#else
+        return L"\"" + FindSftpExe() + L"\" -D /usr/lib/openssh/sftp-server";
+#endif
     }
 };
 static void RealSftpProtocol(const Host& host, const Inventory& inventory) {
+#if defined(_WIN32)
     if (GetFileAttributesW(L"C:\\Program Files\\Git\\usr\\lib\\ssh\\sftp-server.exe") == INVALID_FILE_ATTRIBUTES) {
         std::cout << "SKIP: local OpenSSH SFTP server is not installed\n"; return;
     }
@@ -74,6 +81,11 @@ static void RealSftpProtocol(const Host& host, const Inventory& inventory) {
     wchar_t oldPath[32768]{};
     GetEnvironmentVariableW(L"PATH", oldPath, 32768);
     SetEnvironmentVariableW(L"PATH", (std::wstring(L"C:\\Program Files\\Git\\usr\\bin;") + oldPath).c_str());
+#else
+    if (!std::filesystem::exists("/usr/lib/openssh/sftp-server")) {
+        std::cout << "SKIP: local OpenSSH SFTP server is not installed\n"; return;
+    }
+#endif
     std::filesystem::create_directories("sandbox/remote files/child");
     for (int i = 0; i < 140; ++i) std::ofstream("sandbox/remote files/file-" + std::to_string(i) + ".txt") << "fixture";
     std::ofstream("sandbox/remote files/Permission denied failure not found.txt") << "valid filename";
@@ -117,7 +129,9 @@ static void RealSftpProtocol(const Host& host, const Inventory& inventory) {
            std::filesystem::file_size("sandbox/remote files/created-empty.txt") == 0);
     assert(fs.DeleteItem(base + L"/created-empty.txt", false, &error));
     assert(fs.SessionConnectCount() == 1); // all SFTP ops reused one persistent session!
+#if defined(_WIN32)
     SetEnvironmentVariableW(L"PATH", oldPath);
+#endif
     std::cout << "PASS: real OpenSSH SFTP protocol (1 persistent session), 140-file list, 0ms cache, paths with spaces, cd, upload/download/rename/delete\n";
 }
 int main() {

@@ -1,27 +1,40 @@
 cmake_minimum_required(VERSION 3.20)
-project(FullTerminal VERSION 1.2.0 LANGUAGES C CXX RC)
+if(WIN32)
+    project(FullTerminal VERSION 1.2.0 LANGUAGES C CXX RC)
+else()
+    project(FullTerminal VERSION 1.2.0 LANGUAGES C CXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Tek tasinabilir exe: statik CRT, harici DLL yok
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+if(WIN32)
+    # Tek tasinabilir exe: statik CRT, harici DLL yok
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-add_definitions(
-    -DUNICODE
-    -D_UNICODE
-    -DWIN32_LEAN_AND_MEAN
-    -DNOMINMAX
-    -DWINVER=0x0A00
-    -D_WIN32_WINNT=0x0A00
-    -DNTDDI_VERSION=0x0A000006   # NTDDI_WIN10_RS5: ConPTY API'si icin sart
-)
+    add_definitions(
+        -DUNICODE
+        -D_UNICODE
+        -DWIN32_LEAN_AND_MEAN
+        -DNOMINMAX
+        -DWINVER=0x0A00
+        -D_WIN32_WINNT=0x0A00
+        -DNTDDI_VERSION=0x0A000006   # NTDDI_WIN10_RS5: ConPTY API'si icin sart
+    )
+else()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/deps/extracted/usr/include")
+        include_directories(deps/extracted/usr/include deps/extracted/usr/include/freetype2)
+        link_directories(deps/lib)
+    endif()
+endif()
 
 include_directories(src resources)
 add_library(ft_sqlite STATIC vendor/sqlite/sqlite3.c)
 target_include_directories(ft_sqlite PUBLIC vendor/sqlite)
 target_compile_definitions(ft_sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION SQLITE_ENABLE_COLUMN_METADATA)
-include(cmake/NativeClients.cmake)
+if(WIN32)
+    include(cmake/NativeClients.cmake)
+endif()
 
 set(SOURCES
     src/main.cpp
@@ -67,8 +80,6 @@ set(SOURCES
     src/services/SessionReplayer.h
     src/services/SessionReplayer.cpp
 
-    src/transport/pty/ConPty.h
-    src/transport/pty/ConPty.cpp
     src/transport/daemon/PtySession.h
     src/transport/daemon/PtySession.cpp
     src/transport/daemon/PtySessionClient.h
@@ -115,7 +126,27 @@ set(SOURCES
     src/ui/MainWindow_Fleet.cpp
     src/ui/MainWindow_Replay.cpp
     src/ui/MainWindow_Database.cpp
+)
 
+if(NOT WIN32)
+    # Linux: ODBC/HTTP Windows arka uclari yerine POSIX/X11/OpenGL uygulamalari
+    list(APPEND SOURCES
+        src/transport/pty/PosixPty.h
+        src/transport/pty/PosixPty.cpp
+        src/render/Renderer_Linux.cpp
+        src/ui/MainWindow_Linux.cpp
+        src/platform/linux/LinuxNative.h
+        src/platform/linux/LinuxNative.cpp
+    )
+    add_executable(fullterminal ${SOURCES})
+    target_compile_options(fullterminal PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-result)
+    target_link_libraries(fullterminal PRIVATE ft_sqlite X11 GL freetype fontconfig pthread util dl)
+    return()
+endif()
+
+list(APPEND SOURCES
+    src/transport/pty/ConPty.h
+    src/transport/pty/ConPty.cpp
     resources/FullTerminal.rc
 )
 

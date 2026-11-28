@@ -1,8 +1,31 @@
 #include "database/SqlSyntax.h"
 #include "ui/Ui.h"
 #include "ui/Theme.h"
+#include "core/Platform.h"
+#include "core/Utf8.h"
 
-#include <windows.h>
+#if !defined(_WIN32)
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <chrono>
+#include <unistd.h>
+#ifdef None
+#undef None
+#endif
+#ifdef Status
+#undef Status
+#endif
+#ifdef Success
+#undef Success
+#endif
+#ifdef True
+#undef True
+#endif
+#ifdef False
+#undef False
+#endif
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
@@ -52,7 +75,7 @@ bool ParseHex6(const std::wstring& s, uint32_t& out) {
 
 std::wstring FormatHex6(uint32_t v) {
     wchar_t b[16];
-    swprintf_s(b, L"#%06X", v & 0xFFFFFFu);
+    swprintf(b, sizeof(b) / sizeof(wchar_t), L"#%06X", v & 0xFFFFFFu);
     return b;
 }
 
@@ -60,6 +83,7 @@ std::wstring FormatHex6(uint32_t v) {
 
 // ------------------------------------------------------------------ pano ---
 
+#if defined(_WIN32)
 std::wstring ClipboardGetText(HWND owner) {
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
     // Panoyu baska bir surec tutuyor olabilir; birkac kez dene.
@@ -104,6 +128,77 @@ bool ClipboardSetText(HWND owner, const std::wstring& text) {
     }
     return false;
 }
+#else
+static std::wstring s_uiClipboard;
+
+std::wstring ClipboardGetText(HWND owner) {
+    if (owner) {
+        auto* lh = reinterpret_cast<LinuxWindowHandle*>(owner);
+        if (lh && lh->display && lh->window) {
+            Display* dpy = reinterpret_cast<Display*>(lh->display);
+            Window win = static_cast<Window>(lh->window);
+            Atom clipAtom = XInternAtom(dpy, "CLIPBOARD", 0);
+            Window clipOwner = XGetSelectionOwner(dpy, clipAtom);
+            if (clipOwner == win) {
+                return s_uiClipboard;
+            }
+            if (clipOwner != 0) {
+                Atom utf8Atom = XInternAtom(dpy, "UTF8_STRING", 0);
+                Atom propAtom = XInternAtom(dpy, "FT_CLIP_PROP", 0);
+                XConvertSelection(dpy, clipAtom, utf8Atom, propAtom, win, 0L /*CurrentTime*/);
+                XFlush(dpy);
+
+                auto start = std::chrono::steady_clock::now();
+                XEvent ev;
+                bool got = false;
+                while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() < 120) {
+                    if (XCheckTypedWindowEvent(dpy, win, SelectionNotify, &ev)) {
+                        got = true;
+                        break;
+                    }
+                    usleep(3000);
+                }
+
+                if (got && ev.xselection.property != 0) {
+                    Atom actualType = 0;
+                    int actualFormat = 0;
+                    unsigned long nitems = 0, bytesAfter = 0;
+                    unsigned char* data = nullptr;
+                    if (XGetWindowProperty(dpy, win, ev.xselection.property, 0, 1024 * 1024,
+                                           0, AnyPropertyType, &actualType, &actualFormat,
+                                           &nitems, &bytesAfter, &data) == 0 && data) {
+                        std::string u8(reinterpret_cast<char*>(data), nitems);
+                        XFree(data);
+                        XDeleteProperty(dpy, win, ev.xselection.property);
+                        if (!u8.empty()) {
+                            s_uiClipboard = Utf8ToWide(u8);
+                            return s_uiClipboard;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return s_uiClipboard;
+}
+
+bool ClipboardSetText(HWND owner, const std::wstring& text) {
+    s_uiClipboard = text;
+    if (owner) {
+        auto* lh = reinterpret_cast<LinuxWindowHandle*>(owner);
+        if (lh && lh->display && lh->window) {
+            Display* dpy = reinterpret_cast<Display*>(lh->display);
+            Window win = static_cast<Window>(lh->window);
+            Atom clipAtom = XInternAtom(dpy, "CLIPBOARD", 0);
+            Atom primAtom = XA_PRIMARY;
+            XSetSelectionOwner(dpy, clipAtom, win, 0L /*CurrentTime*/);
+            XSetSelectionOwner(dpy, primAtom, win, 0L /*CurrentTime*/);
+            XFlush(dpy);
+        }
+    }
+    return true;
+}
+#endif
 
 // ---------------------------------------------------------------- cerceve ---
 
@@ -461,6 +556,18 @@ void Ui::EditTextArea(std::wstring& text) {
         return (int)(lineStarts[l] + c);
     };
 
+    auto wordLeft = [&](int i) {
+        while (i > 0 && iswspace(text[(size_t)i - 1])) --i;
+        while (i > 0 && !iswspace(text[(size_t)i - 1])) --i;
+        return i;
+    };
+    auto wordRight = [&](int i) {
+        const int n = (int)text.size();
+        while (i < n && !iswspace(text[(size_t)i])) ++i;
+        while (i < n && iswspace(text[(size_t)i])) ++i;
+        return i;
+    };
+
     for (const UiKey& k : m_in->keys) {
         lineStarts.assign(1,0);
         for(size_t n=0;n<text.size();++n)if(text[n]==L'\n')lineStarts.push_back(n+1);
@@ -469,13 +576,15 @@ void Ui::EditTextArea(std::wstring& text) {
 
         switch (k.vk) {
         case VK_LEFT:
-            if (hasSel() && !k.shift) m_caret = selLo();
-            else                      m_caret = std::max(0, m_caret - 1);
+            if (k.ctrl)                    m_caret = wordLeft(m_caret);
+            else if (hasSel() && !k.shift) m_caret = selLo();
+            else                           m_caret = std::max(0, m_caret - 1);
             if (!k.shift) m_anchor = m_caret;
             break;
         case VK_RIGHT:
-            if (hasSel() && !k.shift) m_caret = selHi();
-            else                      m_caret = std::min((int)text.size(), m_caret + 1);
+            if (k.ctrl)                    m_caret = wordRight(m_caret);
+            else if (hasSel() && !k.shift) m_caret = selHi();
+            else                           m_caret = std::min((int)text.size(), m_caret + 1);
             if (!k.shift) m_anchor = m_caret;
             break;
         case VK_UP:
@@ -510,14 +619,16 @@ void Ui::EditTextArea(std::wstring& text) {
             break;
         case VK_BACK:
             if (!eraseSel() && m_caret > 0) {
-                text.erase((size_t)m_caret - 1, 1);
-                --m_caret;
-                m_anchor = m_caret;
+                const int from = k.ctrl ? wordLeft(m_caret) : m_caret - 1;
+                text.erase((size_t)from, (size_t)(m_caret - from));
+                m_caret = m_anchor = from;
             }
             break;
         case VK_DELETE:
             if (!eraseSel() && m_caret < (int)text.size()) {
-                text.erase((size_t)m_caret, 1);
+                const int to = k.ctrl ? wordRight(m_caret) : m_caret + 1;
+                text.erase((size_t)m_caret, (size_t)(to - m_caret));
+                m_anchor = m_caret;
             }
             break;
         case 'A':

@@ -1,4 +1,5 @@
 #include "ui/MainWindowInternal.h"
+#include "transport/daemon/SessionDaemon.h"
 #include <cassert>
 #include <iostream>
 #include <filesystem>
@@ -9,6 +10,7 @@ class WindowPresentationTest {
     static inline std::wstring copied;
     static bool Copy(HWND, const std::wstring& value) { copied = value; return true; }
     static uint32_t Pixel(Renderer& renderer, int x, int y) {
+#if defined(_WIN32)
         Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer, staging;
         assert(SUCCEEDED(renderer.m_swap->GetBuffer(0, IID_PPV_ARGS(&buffer))));
         D3D11_TEXTURE2D_DESC desc{}; buffer->GetDesc(&desc);
@@ -22,6 +24,12 @@ class WindowPresentationTest {
         uint32_t pixel; memcpy(&pixel, (char*)map.pData + y * map.RowPitch + x * 4, 4);
         renderer.m_d3dCtx->Unmap(staging.Get(), 0);
         return pixel;
+#else
+        assert(x >= 0 && y >= 0 && x < (int)renderer.Width() && y < (int)renderer.Height());
+        uint32_t pixel = 0;
+        glReadPixels(x, (int)renderer.Height() - 1 - y, 1, 1, GL_BGRA, GL_UNSIGNED_BYTE, &pixel);
+        return pixel;
+#endif
     }
     static void Settle(MainWindow& w) {
         w.UpdateQuakeAnimation();
@@ -93,6 +101,7 @@ class WindowPresentationTest {
         assert(s.TextInAbsRange(x0,y0,x1,y1) == "abc/def-ghijkl");
     }
     static bool HasColor(Renderer& renderer, D2D1_RECT_F area, uint32_t rgb) {
+#if defined(_WIN32)
         Microsoft::WRL::ComPtr<ID3D11Texture2D> buffer, staging;
         assert(SUCCEEDED(renderer.m_swap->GetBuffer(0, IID_PPV_ARGS(&buffer))));
         D3D11_TEXTURE2D_DESC desc{}; buffer->GetDesc(&desc);
@@ -112,6 +121,22 @@ class WindowPresentationTest {
             }
         renderer.m_d3dCtx->Unmap(staging.Get(), 0);
         return found;
+#else
+        const int x0 = std::max(0, (int)area.left);
+        const int y0 = std::max(0, (int)area.top);
+        const int x1 = std::min((int)renderer.Width(), (int)area.right);
+        const int y1 = std::min((int)renderer.Height(), (int)area.bottom);
+        if (x1 <= x0 || y1 <= y0) return false;
+        const int w = x1 - x0, h = y1 - y0;
+        std::vector<uint32_t> pixels((size_t)w * h, 0);
+        glReadPixels(x0, (int)renderer.Height() - y1, w, h, GL_BGRA, GL_UNSIGNED_BYTE, pixels.data());
+        for (uint32_t px : pixels) {
+            int delta = 0;
+            for (int shift : {0,8,16}) delta += std::abs((int)((px>>shift)&255)-(int)((rgb>>shift)&255));
+            if (delta < 25) return true;
+        }
+        return false;
+#endif
     }
     static void SessionNamesAndColors(MainWindow& w) {
         w.m_tabs.clear(); w.m_tabLayouts.clear(); w.m_labelCache.clear();
@@ -181,6 +206,244 @@ class WindowPresentationTest {
         Settle(w);
         assert(w.SaveScreenshot(L"ssh-theme-and-names.png"));
         std::cout << "PASS: Hub names/suffixes/manual overrides/persisted split names; uncolored SSH prompt pixels in 4 themes, 2 sessions\n";
+    }
+    static void SplitTabPreservesTitle(MainWindow& w) {
+        w.m_tabs.clear(); w.m_tabLayouts.clear(); w.m_labelCache.clear();
+        w.m_view = MainWindow::View::Terminal;
+        Host host; host.label = L"Raspberry Pi"; host.address = L"fixture.invalid";
+        auto make = [&] {
+            auto t = std::make_shared<TerminalTab>(); t->SetSshSession(host); t->SetSshStage(SshStage::Connected);
+            return t;
+        };
+        auto tabA = make(), tabB = make();
+        for (const auto& tab : {tabA, tabB}) {
+            w.m_tabs.push_back(tab);
+            w.m_tabLayouts.push_back(std::make_unique<PaneLayout>(tab));
+        }
+        w.m_active = 0;
+        w.ComputeLayout();
+        Settle(w);
+        assert(w.TabTitle(0) == L"Raspberry Pi" && w.TabTitle(1) == L"Raspberry Pi 1");
+
+        // Rename Tab 0 through the UI modal flow, then split it twice and switch panes.
+        w.StartRenameTab(0);
+        w.m_renameTabText = L"Prod API";
+        w.OnKeyDown(VK_RETURN, false);
+        Settle(w);
+        assert(w.TabTitle(0) == L"Prod API" && w.TabCustomTitle(0) == L"Prod API");
+        assert(!w.m_labelCache.empty() && w.m_labelCache[0].src == L"Prod API");
+
+        auto paneA2 = make();
+        w.m_tabLayouts[0]->SplitActive(SplitDirection::Vertical, paneA2);
+        w.m_tabs[0] = w.m_tabLayouts[0]->GetFocusedTab();
+        assert(w.m_tabs[0] == paneA2);
+        w.ComputeLayout();
+        Settle(w);
+        assert(w.TabTitle(0) == L"Prod API" && w.m_labelCache[0].src == L"Prod API");
+
+        auto paneA3 = make();
+        w.m_tabLayouts[0]->SplitActive(SplitDirection::Horizontal, paneA3);
+        w.m_tabs[0] = w.m_tabLayouts[0]->GetFocusedTab();
+        w.CyclePaneFocus(true);
+        w.ComputeLayout();
+        Settle(w);
+        assert(w.TabTitle(0) == L"Prod API" && w.m_labelCache[0].src == L"Prod API");
+
+        // Closing the original primary pane must still preserve the tab's assigned custom name.
+        const uint32_t origPaneId = w.m_tabLayouts[0]->FindPaneIdByTab(tabA.get());
+        assert(origPaneId != 0 && w.m_tabLayouts[0]->ClosePane(origPaneId));
+        w.m_tabs[0] = w.m_tabLayouts[0]->GetFocusedTab();
+        w.ComputeLayout();
+        Settle(w);
+        assert(w.TabTitle(0) == L"Prod API" && w.m_labelCache[0].src == L"Prod API");
+
+        // Splitting an unrenamed tab must also keep its original tab title rather than jumping to the split pane's suffix.
+        auto paneB2 = make();
+        w.m_tabLayouts[1]->SplitActive(SplitDirection::Vertical, paneB2);
+        w.m_tabs[1] = w.m_tabLayouts[1]->GetFocusedTab();
+        assert(w.m_tabs[1] == paneB2);
+        w.ComputeLayout();
+        Settle(w);
+        assert(w.TabTitle(1) == L"Raspberry Pi 1" && w.m_labelCache[1].src == L"Raspberry Pi 1");
+
+        // Persisting session while a newly split pane is focused must still save the tab's customTitle.
+        w.m_cfg.restoreSessions = true;
+        assert(w.SaveSession());
+        std::ifstream saved(std::filesystem::path(w.m_dataDir) / "session.json");
+        const std::string json((std::istreambuf_iterator<char>(saved)), {});
+        assert(json.find("Prod API") != std::string::npos);
+
+        // Resetting custom title clears it cleanly across split panes.
+        w.SetTabCustomTitle(0, L"");
+        Settle(w);
+        assert(w.TabCustomTitle(0).empty() && w.TabTitle(0) != L"Prod API");
+
+#if !defined(_WIN32)
+        // Verify real Linux terminal modifier shortcuts (Ctrl+Left, Ctrl+Right, Ctrl+Backspace, Ctrl+Delete)
+        // end-to-end against an interactive bash readline PTY session!
+        assert(ModifierCode() == 1);
+        LinuxSetModifiers(MOD_CONTROL);
+        assert(ModifierCode() == 5);
+        assert(CsiFinal('D', ModifierCode(), false) == "\x1b[1;5D");
+        assert(CsiFinal('C', ModifierCode(), false) == "\x1b[1;5C");
+        assert(CsiTilde(3, ModifierCode()) == "\x1b[3;5~");
+        LinuxSetModifiers(MOD_ALT);
+        assert(ModifierCode() == 3);
+        assert(CsiFinal('D', ModifierCode(), false) == "\x1b[1;3D");
+        LinuxSetModifiers(0);
+
+        ShellProfile bashProf;
+        bashProf.id = L"test:bash";
+        bashProf.name = L"Bash";
+        bashProf.kind = ProfileKind::Custom;
+        bashProf.rawCommand = L"/bin/bash --noprofile --norc -i";
+        bashProf.env.push_back({L"PS1", L"$ "});
+        bashProf.env.push_back({L"INPUTRC", L"/etc/inputrc"});
+        auto liveBash = std::make_shared<TerminalTab>();
+        std::wstring startErr;
+        assert(liveBash->Start(bashProf, 80, 24, w.m_hwnd, WM_PTY_DATA, &startErr));
+        w.m_tabs.clear(); w.m_tabLayouts.clear(); w.m_labelCache.clear();
+        w.m_tabs.push_back(liveBash);
+        w.m_tabLayouts.push_back(std::make_unique<PaneLayout>(liveBash));
+        w.m_active = 0;
+        w.m_view = MainWindow::View::Terminal;
+        w.m_ui.SetFocus(0);
+        w.ComputeLayout();
+        Settle(w);
+
+        auto pumpPty = [&](int waitMs) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+            while (std::chrono::steady_clock::now() < deadline) {
+                liveBash->Pump();
+                w.Tick();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
+        pumpPty(200);
+
+        // Type: "echo alpha beta gamma"
+        for (wchar_t ch : std::wstring(L"echo alpha beta gamma")) w.OnChar(ch, false);
+        pumpPty(80);
+        // Ctrl+Left jumps before "gamma"; Ctrl+Backspace deletes "beta "; Ctrl+Delete deletes "gamma"; type "OK" + Enter
+        LinuxSetModifiers(MOD_CONTROL);
+        w.OnKeyDown(VK_LEFT, false);
+        w.OnKeyDown(VK_BACK, false);
+        w.OnKeyDown(VK_DELETE, false);
+        LinuxSetModifiers(0);
+        w.OnKeyDown('O', false); w.OnChar(L'O', false);
+        w.OnKeyDown('K', false); w.OnChar(L'K', false);
+        w.OnKeyDown(VK_RETURN, false); w.OnChar(L'\r', false);
+
+        bool sawEditedOutput = false;
+        for (int attempt = 0; attempt < 40 && !sawEditedOutput; ++attempt) {
+            pumpPty(40);
+            const std::string dump = liveBash->screen().TextInRange(0, 0, 79, 23);
+            if (dump.find("\nalpha OK") != std::string::npos || dump.find("alpha OK\n") != std::string::npos) {
+                sawEditedOutput = true;
+            }
+        }
+        liveBash->Close();
+        assert(sawEditedOutput);
+
+        // Verify per-tab Kubernetes YAML isolation across close & reopen (Tab 0=A, Tab 1=B, Tab 2=C):
+        // Neither daemon reattach nor cold restart may overwrite A and B with the last-selected C.yaml!
+        {
+            const auto k8sFixtureDir = std::filesystem::path(w.m_dataDir) / "k8s-src";
+            std::filesystem::create_directories(k8sFixtureDir);
+            auto writeKube = [&](const char* file, const char* ctx) {
+                const auto p = k8sFixtureDir / file;
+                std::ofstream(p) << "apiVersion: v1\nkind: Config\ncurrent-context: " << ctx
+                                 << "\nclusters:\n- name: " << ctx << "\n  cluster:\n    server: https://127.0.0.1:6443\n"
+                                 << "contexts:\n- name: " << ctx << "\n  context:\n    cluster: " << ctx << "\n";
+                return p.wstring();
+            };
+            K8sManager::Instance().Init(w.m_dataDir);
+            assert(K8sManager::Instance().ImportYamlFile(writeKube("cluster-a.yaml", "ctx-a")));
+            assert(K8sManager::Instance().ImportYamlFile(writeKube("cluster-b.yaml", "ctx-b")));
+            assert(K8sManager::Instance().ImportYamlFile(writeKube("cluster-c.yaml", "ctx-c")));
+
+            std::wstring pathA, pathB, pathC;
+            for (const auto& kc : K8sManager::Instance().Kubeconfigs()) {
+                const auto fn = std::filesystem::path(kc.path).filename().string();
+                if (fn == "cluster-a.yaml") pathA = kc.path;
+                else if (fn == "cluster-b.yaml") pathB = kc.path;
+                else if (fn == "cluster-c.yaml") pathC = kc.path;
+            }
+            assert(!pathA.empty() && !pathB.empty() && !pathC.empty());
+
+            w.m_profiles = { bashProf };
+            w.m_cfg.restoreSessions = true;
+            w.m_cfg.k8sAutoEnv = true;
+            w.m_tabs.clear(); w.m_tabLayouts.clear(); w.m_labelCache.clear();
+            for (int i = 0; i < 3; ++i) {
+                auto t = std::make_shared<TerminalTab>();
+                assert(t->Start(bashProf, 80, 24, w.m_hwnd, WM_PTY_DATA, &startErr));
+                w.m_tabs.push_back(t);
+                w.m_tabLayouts.push_back(std::make_unique<PaneLayout>(t));
+            }
+            pumpPty(180);
+
+            w.m_active = 0; K8sManager::Instance().SetActiveKubeconfig(0);
+            assert(w.ExportKubeconfigToTerminals(true, false, pathA) == 1);
+            w.m_active = 1;
+            assert(w.ExportKubeconfigToTerminals(true, false, pathB) == 1);
+            w.m_active = 2;
+            // Make cluster-c the global last-selected kubeconfig!
+            for (size_t ki = 0; ki < K8sManager::Instance().Kubeconfigs().size(); ++ki) {
+                if (K8sManager::Instance().Kubeconfigs()[ki].path == pathC) {
+                    K8sManager::Instance().SetActiveKubeconfig(ki);
+                    break;
+                }
+            }
+            assert(w.ExportKubeconfigToTerminals(true, false, pathC) == 1);
+            pumpPty(120);
+
+            // 1) Detach + RestoreSession (daemon reattach path)
+            assert(w.SaveSession());
+            for (auto& lay : w.m_tabLayouts) for (auto& t : lay->GetAllTabs()) t->Detach();
+            w.m_tabs.clear(); w.m_tabLayouts.clear();
+            assert(w.RestoreSession() && w.m_tabs.size() == 3);
+            assert(w.m_tabs[0]->KubeconfigPath() == pathA);
+            assert(w.m_tabs[1]->KubeconfigPath() == pathB);
+            assert(w.m_tabs[2]->KubeconfigPath() == pathC);
+
+            // 2) Full cold restart (daemon stopped -> fresh bash processes spawned per tab)
+            assert(w.SaveSession());
+            for (auto& lay : w.m_tabLayouts) for (auto& t : lay->GetAllTabs()) t->Close();
+            w.m_tabs.clear(); w.m_tabLayouts.clear();
+            {
+                auto req = json::Value::Object(); json::Value resp;
+                req["action"] = "stop";
+                SessionDaemon::Request(req, resp);
+            }
+            assert(w.RestoreSession() && w.m_tabs.size() == 3);
+            assert(w.m_tabs[0]->KubeconfigPath() == pathA);
+            assert(w.m_tabs[1]->KubeconfigPath() == pathB);
+            assert(w.m_tabs[2]->KubeconfigPath() == pathC);
+
+            pumpPty(180);
+            for (size_t i = 0; i < 3; ++i) {
+                w.m_tabs[i]->Write("basename \"$KUBECONFIG\"\r");
+            }
+            bool gotA = false, gotB = false, gotC = false;
+            for (int attempt = 0; attempt < 40 && !(gotA && gotB && gotC); ++attempt) {
+                pumpPty(40);
+                gotA = w.m_tabs[0]->screen().TextInRange(0, 0, 79, 23).find("cluster-a.yaml") != std::string::npos;
+                gotB = w.m_tabs[1]->screen().TextInRange(0, 0, 79, 23).find("cluster-b.yaml") != std::string::npos;
+                gotC = w.m_tabs[2]->screen().TextInRange(0, 0, 79, 23).find("cluster-c.yaml") != std::string::npos;
+            }
+            for (auto& lay : w.m_tabLayouts) for (auto& t : lay->GetAllTabs()) t->Close();
+            w.m_tabs.clear(); w.m_tabLayouts.clear();
+            assert(gotA && gotB && gotC);
+        }
+
+        {
+            auto req = json::Value::Object(); json::Value resp;
+            req["action"] = "stop";
+            SessionDaemon::Request(req, resp);
+        }
+#endif
+        std::cout << "PASS: split panes preserve custom and primary tab titles; Ctrl+Arrow/Backspace/Delete jump and edit words in bash\n";
     }
     static void SftpMouseNavigation(MainWindow& w) {
         const auto parent = std::filesystem::absolute("ui-sftp-fixture");
@@ -280,6 +543,7 @@ class WindowPresentationTest {
         assert(!IsLaunchAtStartupEnabled(testSubKey));
         assert(SetLaunchAtStartup(true, testSubKey));
         assert(IsLaunchAtStartupEnabled(testSubKey));
+#if defined(_WIN32)
         HKEY hk = nullptr;
         assert(RegOpenKeyExW(HKEY_CURRENT_USER, testSubKey, 0, KEY_READ, &hk) == ERROR_SUCCESS);
         wchar_t regVal[1024]{};
@@ -287,10 +551,22 @@ class WindowPresentationTest {
         assert(RegQueryValueExW(hk, L"FullTerminal", nullptr, &regType, reinterpret_cast<LPBYTE>(regVal), &regBytes) == ERROR_SUCCESS);
         RegCloseKey(hk);
         assert(std::wstring(regVal).find(L"--startup") != std::wstring::npos);
+#else
+        {
+            const auto desktopFile = std::filesystem::temp_directory_path() /
+                ("fullterminal-autostart-" + std::to_string((long)getuid())) /
+                "Software/FullTerminal_RegressionTest/Run/fullterminal.desktop";
+            std::ifstream in(desktopFile);
+            const std::string txt((std::istreambuf_iterator<char>(in)), {});
+            assert(txt.find("--startup") != std::string::npos);
+        }
+#endif
         assert(SetLaunchAtStartup(false, testSubKey));
         assert(!IsLaunchAtStartupEnabled(testSubKey));
+#if defined(_WIN32)
         RegDeleteKeyW(HKEY_CURRENT_USER, testSubKey);
         RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\FullTerminal_RegressionTest");
+#endif
 
         // 2. Startup Visor launch starts hidden in tray (does not cover desktop at login)
         w.SetStartupLaunch(true);
@@ -518,12 +794,16 @@ public:
         SftpModalSortAndSessionPolicyTest(w);
         assert(w.SaveScreenshot(L"window-presentation.png"));
         SessionNamesAndColors(w);
+        SplitTabPreservesTitle(w);
         DestroyWindow(w.m_hwnd);
         std::cout << "PASS: real window modes, GPU alpha, cursor, word selection/copy dispatch, Unicode/wrap/history\n";
     }
 };
 }
-int main() {
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::string_view(argv[1]) == "--daemon") {
+        return ft::SessionDaemon::RunStandalone();
+    }
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

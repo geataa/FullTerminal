@@ -2,6 +2,7 @@
 #include "database/SqlSyntax.h"
 #include <sybfront.h>
 #include <sybdb.h>
+#include <mutex>
 
 namespace ft::db {
 class SqlServerBackend final:public NativeBackend {

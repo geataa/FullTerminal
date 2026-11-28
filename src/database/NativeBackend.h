@@ -32,6 +32,7 @@ Result NativeError(const wchar_t* message);
 // Public trust anchors only; the temporary bundle is removed after TLS setup.
 class WindowsTrustBundle {
     std::wstring path;
+    bool ownsFile = false;
 public:
     ~WindowsTrustBundle();
     std::wstring Create();

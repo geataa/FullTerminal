@@ -1,7 +1,19 @@
+#if defined(_WIN32)
 #include <winsock2.h>
+#else
+#include <sys/socket.h>
+#ifndef INVALID_SOCKET
+#define INVALID_SOCKET (-1)
+#endif
+#ifndef SD_BOTH
+#define SD_BOTH SHUT_RDWR
+#endif
+using SOCKET = int;
+#endif
 #include "database/NativeBackend.h"
 #include <mysql.h>
 #include <array>
+#include <mutex>
 
 namespace ft::db {
 class MysqlBackend final:public NativeBackend {

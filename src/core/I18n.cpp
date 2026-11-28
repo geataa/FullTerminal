@@ -1,6 +1,11 @@
 #include "core/I18n.h"
 #include <algorithm>
 #include <cwctype>
+#if !defined(_WIN32)
+#include <cwchar>
+#include <mutex>
+#include <unordered_map>
+#endif
 
 namespace ft {
 
@@ -256,10 +261,10 @@ static const wchar_t* const kEn[(int)Msg::_Count] = {
     L"Connecting to host...",
     L"Authenticating credentials...",
     L"Securing connection...",
-    L"Launch at Windows Startup",
-    L"Automatically starts FullTerminal when you sign in to Windows (starts silently in tray when Visor or background mode is enabled).",
-    L"FullTerminal will launch automatically when Windows starts",
-    L"Removed from Windows startup"
+    L"Launch on Startup",
+    L"Automatically starts FullTerminal when you sign in (starts silently in tray when Visor or background mode is enabled).",
+    L"FullTerminal will launch automatically on startup",
+    L"Removed from startup"
 };
 
 // 1: Türkçe
@@ -493,10 +498,10 @@ static const wchar_t* const kTr[(int)Msg::_Count] = {
     L"Sunucuya bağlanılıyor...",
     L"Kimlik doğrulanıyor...",
     L"Güvenli el sıkışma yapılıyor...",
-    L"Windows Başlangıcında Otomatik Çalıştır",
-    L"Windows oturumu açıldığında FullTerminal'i otomatik başlatır (Visor veya arka plan modu açıksa tepside sessizce başlar).",
-    L"FullTerminal Windows başlangıcında otomatik çalışacak",
-    L"Windows başlangıç listesinden kaldırıldı"
+    L"Açılışta Otomatik Çalıştır",
+    L"Oturum açıldığında FullTerminal'i otomatik başlatır (Visor veya arka plan modu açıksa tepside sessizce başlar).",
+    L"FullTerminal açılışta otomatik çalışacak",
+    L"Açılışta otomatik çalıştırma kapatıldı"
 };
 
 // 2: Русский (Russian - Zorunlu)
@@ -3771,18 +3776,23 @@ const wchar_t* I18n::CurrentBadge() {
     return kLanguages[idx].badge;
 }
 
+#if !defined(_WIN32)
+static const wchar_t* PlatformText(const wchar_t* s);
+#endif
+
 const wchar_t* I18n::Get(Msg key) {
     const int ki = static_cast<int>(key);
     if (ki < 0 || ki >= static_cast<int>(Msg::_Count)) return L"";
     const int li = static_cast<int>(s_currentLang);
-    if (li < 0 || li >= 16) {
-        return kEn[ki];
-    }
-    const wchar_t* str = kAllTables[li][ki];
+    const wchar_t* str = (li >= 0 && li < 16) ? kAllTables[li][ki] : kEn[ki];
     if (!str || !str[0]) {
-        return kEn[ki]; // Fallback to English
+        str = kEn[ki]; // Fallback to English
     }
+#if !defined(_WIN32)
+    return PlatformText(str);
+#else
     return str;
+#endif
 }
 
 const std::vector<LangInfo>& I18n::Languages() {
@@ -3790,11 +3800,67 @@ const std::vector<LangInfo>& I18n::Languages() {
 }
 
 
+#if !defined(_WIN32)
+// Linux: Windows'a ozgu ifadeleri (ssh.exe, FullTerminal.exe, "Windows kullanicisi",
+// DLL, OpenSSH kurulum ipucu) tek yerde uyarlar; cagri yerleri ve Windows metni
+// upstream ile birebir kalir. Literal adresine gore onbellekli (UI thread).
+static const wchar_t* PlatformText(const wchar_t* s) {
+    if (!s || !*s) return s ? s : L"";
+    static std::mutex mu;
+    static std::unordered_map<const wchar_t*, std::wstring> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = cache.find(s); it != cache.end()) return it->second.c_str();
+    static const std::pair<const wchar_t*, const wchar_t*> kWhole[] = {
+        { L"Windows OpenSSH client (ssh.exe) not found. Install via Settings > Apps > Optional features.",
+          L"OpenSSH client (ssh) not found. Install the openssh-client package (e.g. sudo apt install openssh-client)." },
+        { L"Windows OpenSSH istemcisi (ssh.exe) bulunamadı. Ayarlar > Uygulamalar > İsteğe bağlı özellikler üzerinden kurabilirsin.",
+          L"OpenSSH istemcisi (ssh) bulunamadı. openssh-client paketini kurabilirsin (örn. sudo apt install openssh-client)." },
+        { L"Native C++, zero UI framework. Single portable executable, zero external DLL dependencies.",
+          L"Native C++, zero UI framework. Single portable binary (AppImage / tar.gz), no installation required." },
+        { L"Native C++, hiçbir UI çatısı yok. Tek taşınabilir exe, harici DLL sıfır.",
+          L"Native C++, hiçbir UI çatısı yok. Tek taşınabilir ikili (AppImage / tar.gz), kurulum gerekmez." },
+    };
+    std::wstring out = s;
+    bool whole = false;
+    for (const auto& [from, to] : kWhole) {
+        if (out == from) { out = to; whole = true; break; }
+    }
+    if (!whole) {
+        static const std::pair<const wchar_t*, const wchar_t*> kParts[] = {
+            { L"FullTerminal.exe", L"fullterminal" },
+            { L"portable_data\\", L"" },
+            { L"ssh.exe", L"ssh" },
+            { L"sftp.exe", L"sftp" },
+            { L"Restarting Windows starts new shells.", L"Restarting the computer starts new shells." },
+            { L"Windows yeniden başlatılırsa yeni kabuk açılır.", L"Bilgisayar yeniden başlatılırsa yeni kabuk açılır." },
+            { L"for this Windows user", L"for this Linux user/machine" },
+            { L"bu Windows kullanıcısında", L"bu Linux kullanıcısında/makinesinde" },
+            { L"on this Windows account", L"on this Linux account/machine" },
+            { L"Bu Windows hesabında", L"Bu Linux hesabında/makinesinde" },
+            { L"(Windows encrypted storage)", L"(encrypted storage, bound to this user and machine)" },
+            { L"(Windows ile şifreli kayıt)", L"(bu kullanıcı ve makineye bağlı şifreli kayıt)" },
+        };
+        for (const auto& [from, to] : kParts) {
+            const size_t fl = wcslen(from);
+            for (size_t p = out.find(from); p != std::wstring::npos; p = out.find(from, p + wcslen(to)))
+                out.replace(p, fl, to);
+        }
+    }
+    if (out == s) return s;
+    return cache.emplace(s, std::move(out)).first->second.c_str();
+}
+#endif
+
 const wchar_t* I18n::T(const wchar_t* en, const wchar_t* tr) {
+#if !defined(_WIN32)
+    if (s_currentLang == LangId::Tr) return PlatformText(tr ? tr : en);
+    return PlatformText(en ? en : L"");
+#else
     if (s_currentLang == LangId::Tr) {
         return tr ? tr : en;
     }
     return en ? en : L"";
+#endif
 }
 
 void I18n::CycleLanguage() {

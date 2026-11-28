@@ -1,13 +1,17 @@
 #include "model/SftpModel.h"
 #include "core/I18n.h"
+#include "core/Platform.h"
+#if defined(_WIN32)
 #include <windows.h>
 #include <shlwapi.h>
 #include <shellapi.h>
+#endif
 #include <filesystem>
 #include <algorithm>
 
 namespace ft {
 namespace {
+constexpr wchar_t kLocalSep = FT_PATH_SEP[0]; // yerel dosya sistemi ayiricisi
 bool ValidName(const std::wstring& name) {
     return !name.empty() && name != L"." && name != L".." &&
            name.find_first_of(L"/\\\r\n") == std::wstring::npos;
@@ -108,7 +112,7 @@ void SftpController::LocalNavigateUp() {
 }
 void SftpController::LocalNavigateDown(const std::wstring& name) {
     if (name == L"..") LocalNavigateUp();
-    else if (ValidName(name)) SetLocalPath(Join(m_localPath, name, L'\\'));
+    else if (ValidName(name)) SetLocalPath(Join(m_localPath, name, kLocalSep));
 }
 
 void SftpController::ConnectRemote(const Host& host, const std::wstring& initialPath) {
@@ -220,22 +224,22 @@ bool SftpController::RenameRemoteItem(const std::wstring& oldName, const std::ws
 bool SftpController::DeleteLocalItem(const std::wstring& name, bool, std::wstring* err) {
     auto item = std::find_if(m_localItems.begin(), m_localItems.end(), [&](const auto& f) { return f.name == name; });
     if (!ValidName(name) || item == m_localItems.end()) { if (err) *err = L"Invalid selection."; return false; }
-    bool ok = m_localFs.DeleteItem(Join(m_localPath, name, L'\\'), item->isDir, err);
+    bool ok = m_localFs.DeleteItem(Join(m_localPath, name, kLocalSep), item->isDir, err);
     if (ok) RefreshLocal(); return ok;
 }
 bool SftpController::CreateLocalFolder(const std::wstring& name, std::wstring* err) {
     if (!ValidName(name)) { if (err) *err = L"Invalid folder name."; return false; }
-    bool ok = m_localFs.MakeDirectory(Join(m_localPath, name, L'\\'), err);
+    bool ok = m_localFs.MakeDirectory(Join(m_localPath, name, kLocalSep), err);
     if (ok) RefreshLocal(); return ok;
 }
 bool SftpController::CreateLocalFile(const std::wstring& name, std::wstring* err) {
     if (!ValidName(name)) { if (err) *err = TrText(L"Invalid file name.", L"Geçersiz dosya adı."); return false; }
-    bool ok = m_localFs.CreateEmptyFile(Join(m_localPath, name, L'\\'), err);
+    bool ok = m_localFs.CreateEmptyFile(Join(m_localPath, name, kLocalSep), err);
     if (ok) RefreshLocal(); return ok;
 }
 bool SftpController::RenameLocalItem(const std::wstring& oldName, const std::wstring& newName, std::wstring* err) {
     if (!ValidName(oldName) || !ValidName(newName)) { if (err) *err = L"Invalid file name."; return false; }
-    bool ok = m_localFs.Rename(Join(m_localPath, oldName, L'\\'), Join(m_localPath, newName, L'\\'), err);
+    bool ok = m_localFs.Rename(Join(m_localPath, oldName, kLocalSep), Join(m_localPath, newName, kLocalSep), err);
     if (ok) RefreshLocal(); return ok;
 }
 
@@ -244,7 +248,7 @@ bool SftpController::Transfer(const std::wstring& name, bool upload, std::wstrin
     const auto& items = upload ? m_localItems : m_remoteItems;
     auto item = std::find_if(items.begin(), items.end(), [&](const auto& f) { return f.name == name; });
     if (!ValidName(name) || item == items.end()) { if (err) *err = L"Invalid selection."; return false; }
-    const auto local = Join(m_localPath, name, L'\\');
+    const auto local = Join(m_localPath, name, kLocalSep);
     const auto remote = upload ? m_remotePath : Join(m_remotePath, name, L'/');
     auto fs = m_remoteFs; auto generation = m_generation; bool isDir = item->isDir;
     const std::wstring initMsg = upload

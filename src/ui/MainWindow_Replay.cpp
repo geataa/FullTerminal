@@ -1,5 +1,7 @@
 #include "ui/MainWindowInternal.h"
+#if defined(_WIN32)
 #include <commdlg.h>
+#endif
 #include <filesystem>
 
 namespace ft {

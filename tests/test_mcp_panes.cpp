@@ -3,6 +3,7 @@
 #include "core/Settings.h"
 #include "ui/MainWindow.h"
 #include <cassert>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -15,7 +16,7 @@ int main() {
     cfg.Save(PortableDataDir());
     Settings restored; restored.Load(PortableDataDir());
     assert(restored.mcpToken == cfg.mcpToken);
-    std::ifstream in(PortableDataDir() + L"\\settings.ini");
+    std::ifstream in(std::filesystem::path(PortableDataDir()) / "settings.ini");
     std::string text((std::istreambuf_iterator<char>(in)), {});
     in.close();
     assert(text.find("test-token-for-dpapi") == std::string::npos);

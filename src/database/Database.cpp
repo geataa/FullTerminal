@@ -2,12 +2,17 @@
 #include "database/NativeBackend.h"
 #include "core/Utf8.h"
 #include "mcp/Json.h"
+#if defined(_WIN32)
 #include <wincrypt.h>
+#else
+#include "core/SecretStore.h"
+#endif
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 
 namespace ft::db {
+#if defined(_WIN32)
 static std::string Protect(const std::wstring& value) {
     DATA_BLOB in{(DWORD)(value.size()*sizeof(wchar_t)),(BYTE*)value.data()},out{};
     if(!CryptProtectData(&in,L"FullTerminal database",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&out))return {};
@@ -22,6 +27,10 @@ static bool Unprotect(const std::string& text,std::wstring& value) {
     if(!CryptUnprotectData(&in,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&out))return false;
     value.assign((wchar_t*)out.pbData,out.cbData/sizeof(wchar_t));SecureZeroMemory(out.pbData,out.cbData);LocalFree(out.pbData);return true;
 }
+#else
+static std::string Protect(const std::wstring& value) { return secret::Protect(value, "database"); }
+static bool Unprotect(const std::string& text, std::wstring& value) { return secret::Unprotect(text, value, "database"); }
+#endif
 bool LoadProfiles(const std::wstring& dir,std::vector<Profile>& profiles,std::wstring& error) {
     const auto path=std::filesystem::path(dir)/L"databases.json";
     if(!std::filesystem::exists(path))return true;
@@ -60,8 +69,8 @@ bool SaveProfiles(const std::wstring& dir,const std::vector<Profile>& profiles,s
     std::error_code ec;std::filesystem::create_directories(dir,ec);
     const auto path=std::filesystem::path(dir)/L"databases.json";
     const auto temp=path.wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L".tmp";
-    std::ofstream file(temp,std::ios::binary|std::ios::trunc);file<<root.dump();file.close();
-    if(file.fail()||!MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+    std::ofstream file(std::filesystem::path(temp),std::ios::binary|std::ios::trunc);file<<root.dump();file.close();
+    if(file.fail()||!MoveFileExW(temp.c_str(),path.wstring().c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(temp.c_str());error=L"Could not save database connections.";return false;
     }return true;
 }

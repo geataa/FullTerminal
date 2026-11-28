@@ -1,5 +1,6 @@
 #include "services/SessionReplayer.h"
 #include "mcp/Json.h"
+#include "core/Platform.h"
 #include <fstream>
 #include <filesystem>
 #include <algorithm>
@@ -29,7 +30,7 @@ bool SessionReplayer::Load(const std::wstring& path) {
 bool SessionReplayer::LoadBinary(const std::wstring& path) {
     Clear();
     if (!SmallFile(path)) return false;
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
     RecordingHeader h{};
     if (!in.read(reinterpret_cast<char*>(&h), sizeof(h)) || h.magic != 0x43525446 || h.version != 1 ||
         !Dimensions(h.cols, h.rows)) return false;
@@ -61,7 +62,7 @@ bool SessionReplayer::LoadBinary(const std::wstring& path) {
 bool SessionReplayer::LoadAsciinema(const std::wstring& path) {
     Clear();
     if (!SmallFile(path)) return false;
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
     std::string line;
     if (!std::getline(in, line) || line.size() > MaxEvent) return false;
     bool ok = false;

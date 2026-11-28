@@ -1,15 +1,37 @@
+#if defined(_WIN32)
 #include <winsock2.h>
+using SockLen = int;
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <unistd.h>
+#ifndef INVALID_SOCKET
+#define INVALID_SOCKET (-1)
+#endif
+using SOCKET = int;
+using SockLen = socklen_t;
+inline int closesocket(int s){return ::close(s);}
+#endif
 #include "database/NativeBackend.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 using namespace ft;using namespace ft::db;using namespace std::string_literals;
 static Parameter P(std::optional<std::wstring> s){Parameter p;p.value.text=std::move(s);return p;}
 static Result Query(Backend& db,const wchar_t* sql,std::vector<Parameter> params={}){Request r;r.sql=sql;r.parameters=std::move(params);return db.Run(r);}
 static void Good(const Result& r){if(!r.error.empty()){std::fprintf(stderr,"Database operation failed: %s\n",WideToUtf8(r.error).c_str());}assert(r.error.empty());assert(!r.lost);}
-static std::wstring Env(const wchar_t* key){wchar_t* value=nullptr;size_t n=0;_wdupenv_s(&value,&n,key);std::wstring out=value?value:L"";if(value){SecureZeroMemory(value,n*sizeof(wchar_t));free(value);}return out;}
+static std::wstring Env(const wchar_t* key){
+#if defined(_WIN32)
+    wchar_t* value=nullptr;size_t n=0;_wdupenv_s(&value,&n,key);std::wstring out=value?value:L"";if(value){SecureZeroMemory(value,n*sizeof(wchar_t));free(value);}return out;
+#else
+    const char* v=std::getenv(WideToUtf8(key).c_str());return v?Utf8ToWide(v):L"";
+#endif
+}
 
 static void PostgresLive(){
     Profile p;p.host=Env(L"PGHOST");p.port=_wtoi(Env(L"PGPORT").c_str());if(!p.port)p.port=5432;
@@ -60,8 +82,11 @@ int main(int argc,char** argv){
     assert(NumberParameters(L"SELECT $$?$$, $body$ ? $body$, ?",L"@p",1)==L"SELECT $$?$$, $body$ ? $body$, @p1");
     bool caught=false;try{NumberParameters(L"SELECT ?",L"$",2);}catch(...){caught=true;}assert(caught);
     size_t bytes=16*1024*1024;auto value=NativeText("hello",5,bytes);assert(value.truncated&&value.text==L"");
-    WSADATA ws{};assert(WSAStartup(MAKEWORD(2,2),&ws)==0);auto reserved=socket(AF_INET,SOCK_STREAM,0);assert(reserved!=INVALID_SOCKET);
-    sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);assert(bind(reserved,(sockaddr*)&addr,sizeof(addr))==0);int len=sizeof(addr);getsockname(reserved,(sockaddr*)&addr,&len);
+#if defined(_WIN32)
+    WSADATA ws{};assert(WSAStartup(MAKEWORD(2,2),&ws)==0);
+#endif
+    auto reserved=socket(AF_INET,SOCK_STREAM,0);assert(reserved!=INVALID_SOCKET);
+    sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);assert(bind(reserved,(sockaddr*)&addr,sizeof(addr))==0);SockLen len=sizeof(addr);getsockname(reserved,(sockaddr*)&addr,&len);
     for(auto engine:{Engine::PostgreSQL,Engine::MySQL,Engine::SqlServer}){
         Profile p;p.engine=engine;p.host=L"127.0.0.1";p.port=ntohs(addr.sin_port);p.user=L"fixture";p.password=L"DO_NOT_LOG_TEST_PASSWORD";
         auto backend=MakeBackend(engine);auto r=backend->Open(p);assert(!r.error.empty());assert(r.error.find(p.password)==r.error.npos);assert(r.error.find(L"ODBC")==r.error.npos);
@@ -73,17 +98,22 @@ int main(int argc,char** argv){
         auto srv=socket(AF_INET,SOCK_STREAM,0);assert(srv!=INVALID_SOCKET);
         sockaddr_in saddr{};saddr.sin_family=AF_INET;saddr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
         assert(bind(srv,(sockaddr*)&saddr,sizeof(saddr))==0);assert(listen(srv,8)==0);
-        int slen=sizeof(saddr);getsockname(srv,(sockaddr*)&saddr,&slen);
+        SockLen slen=sizeof(saddr);getsockname(srv,(sockaddr*)&saddr,&slen);
         std::atomic<bool> stopSrv{false};
         std::thread mockPg([&]{
-            auto recvExact=[](SOCKET c,char* buf,int n){int got=0;while(got<n){int r=recv(c,buf+got,n-got,0);if(r<=0)return false;got+=r;}return true;};
+            auto recvExact=[](SOCKET c,char* buf,int n){int got=0;while(got<n){int r=(int)recv(c,buf+got,n-got,0);if(r<=0)return false;got+=r;}return true;};
             auto sendMsg=[](SOCKET c,char type,const std::string& body){
                 uint32_t mlen=htonl((uint32_t)(body.size()+4));
                 send(c,&type,1,0);send(c,(const char*)&mlen,4,0);if(!body.empty())send(c,body.data(),(int)body.size(),0);
             };
             while(!stopSrv){
+#if defined(_WIN32)
                 fd_set fds;FD_ZERO(&fds);FD_SET(srv,&fds);timeval tv{0,50000};
                 if(select(0,&fds,nullptr,nullptr,&tv)<=0)continue;
+#else
+                pollfd pfd{srv,POLLIN,0};
+                if(::poll(&pfd,1,50)<=0||!(pfd.revents&POLLIN))continue;
+#endif
                 SOCKET c=accept(srv,nullptr,nullptr);if(c==INVALID_SOCKET)continue;
                 for(;;){
                     uint32_t netLen=0;if(!recvExact(c,(char*)&netLen,4))break;
@@ -118,5 +148,8 @@ int main(int argc,char** argv){
          Request disc;disc.action=Action::Disconnect;pg->Run(disc);}
         stopSrv=true;closesocket(srv);mockPg.join();
     }
-    WSACleanup();puts("Native adapters PASS: parameter lexer, bounded cells, no-driver connection errors, password redaction, PostgreSQL non-TLS prefer & 3D000 database fallback, disconnected state.");
+#if defined(_WIN32)
+    WSACleanup();
+#endif
+    puts("Native adapters PASS: parameter lexer, bounded cells, no-driver connection errors, password redaction, PostgreSQL non-TLS prefer & 3D000 database fallback, disconnected state.");
 }

@@ -3,9 +3,10 @@
 #include "core/Utf8.h"
 #include "transport/agentless/AgentlessExecutor.h"
 
-#include <windows.h>
+#include "core/Platform.h"
 #include <sstream>
 #include <fstream>
+#include <filesystem>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -67,7 +68,8 @@ std::string QuoteArgU8(const std::string& s) {
     return WideToUtf8(QuoteArg(Utf8ToWide(s)));
 }
 
-std::wstring GetEnv(const wchar_t* name) {
+[[maybe_unused]] std::wstring GetEnv(const wchar_t* name) {
+#if defined(_WIN32)
     const DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
     if (need == 0) return {};
     std::wstring v(need, L'\0');
@@ -75,17 +77,24 @@ std::wstring GetEnv(const wchar_t* name) {
     if (got == 0 || got >= need) return {};
     v.resize(got);
     return v;
+#else
+    const char* val = getenv(WideToUtf8(name).c_str());
+    if (!val) return {};
+    return Utf8ToWide(val);
+#endif
 }
 
 bool HasYamlExt(const std::wstring& fname) {
+    if (fname.empty() || fname.front() == L'.') return false;
     const size_t dot = fname.rfind(L'.');
     if (dot == std::wstring::npos) return false;
     std::wstring ext = fname.substr(dot);
     for (auto& c : ext) c = (wchar_t)towlower(c);
-    return ext == L".yaml" || ext == L".yml";
+    return ext == L".yaml" || ext == L".yml" || ext == L".kubeconfig" || ext == L".conf";
 }
 
 std::wstring FullPathOf(const std::wstring& p) {
+#if defined(_WIN32)
     DWORD n = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
     if (n == 0) return p;
     std::wstring out(n, L'\0');
@@ -93,36 +102,35 @@ std::wstring FullPathOf(const std::wstring& p) {
     if (n == 0 || n >= out.size()) return p;
     out.resize(n);
     return out;
+#else
+    std::error_code ec;
+    auto abs = std::filesystem::absolute(std::filesystem::path(p), ec);
+    return ec ? p : abs.wstring();
+#endif
 }
 
 bool ReadWholeFile(const std::wstring& path, std::string& out) {
     out.clear();
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    // Manifest/kubeconfig icin fazlasiyla yeter; yanlis secilen dev dosya UI'yi kilitlemesin
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart > 32ll * 1024 * 1024) {
-        CloseHandle(h);
-        return false;
+    std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
+    if (!ifs.is_open()) return false;
+    ifs.seekg(0, std::ios::end);
+    auto sz = ifs.tellg();
+    if (sz < 0 || sz > 32 * 1024 * 1024) return false;
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0) {
+        ifs.read(out.data(), sz);
     }
-    out.resize((size_t)sz.QuadPart);
-    DWORD got = 0;
-    const bool ok = out.empty() || ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr);
-    CloseHandle(h);
-    if (!ok) { out.clear(); return false; }
-    out.resize(got);
-    return true;
+    return ifs.good() || ifs.gcount() == sz;
 }
 
 bool WriteWholeFile(const std::wstring& path, const std::string& data) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    const bool ok = data.empty() || WriteFile(h, data.data(), (DWORD)data.size(), &written, nullptr);
-    CloseHandle(h);
-    return ok && written == (DWORD)data.size();
+    std::ofstream ofs(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
+    if (!data.empty()) {
+        ofs.write(data.data(), data.size());
+    }
+    return ofs.good();
 }
 
 // BOM'u atar, UTF-16 (PowerShell 5.1 ">" yonlendirmesinin varsayilani) metni UTF-8'e cevirir.
@@ -145,7 +153,7 @@ std::string DecodeYamlText(const std::string& raw) {
 }
 
 // C:\a\b.yaml -> /mnt/c/a/b.yaml (WSL varsayilan automount koku). UNC yollar cevrilemez.
-std::wstring ToWslPath(std::wstring p) {
+[[maybe_unused]] std::wstring ToWslPath(std::wstring p) {
     if (p.rfind(L"\\\\?\\", 0) == 0) p = p.substr(4);
     if (p.size() < 3 || p[1] != L':' || (p[2] != L'\\' && p[2] != L'/')) return {};
     const wchar_t d = (wchar_t)towlower(p[0]);
@@ -407,21 +415,99 @@ K8sManager& K8sManager::Instance() {
 
 bool K8sManager::HasKubectl() {
     // SearchPathW(nullptr, ...) calisma dizinine de bakar; yalniz PATH.
+#if defined(_WIN32)
     return !AgentlessExecutor::FindExecutableOnPath(L"kubectl.exe").empty();
+#else
+    return !AgentlessExecutor::FindExecutableOnPath(L"kubectl").empty();
+#endif
 }
 
 void K8sManager::Init(const std::wstring& dataDir) {
-    m_k8sDir = dataDir + L"\\k8s";
-    CreateDirectoryW(m_k8sDir.c_str(), nullptr);
+    std::filesystem::path p(dataDir);
+    p /= "k8s";
+    m_k8sDir = p.wstring();
+    m_activePath.clear();
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    LoadActiveChoice();
     Rescan(dataDir);
 }
 
 void K8sManager::Rescan(const std::wstring& dataDir) {
-    m_k8sDir = dataDir + L"\\k8s";
+    std::filesystem::path p(dataDir);
+    p /= "k8s";
+    if (m_k8sDir != p.wstring()) {
+        m_k8sDir = p.wstring();
+        m_activePath.clear();
+        LoadActiveChoice();
+    }
     RescanDir();
 }
 
+uint64_t K8sManager::ComputeDirStamp() const {
+    if (m_k8sDir.empty()) return 0;
+    std::error_code ec;
+    uint64_t hash = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        hash ^= v;
+        hash *= 1099511628211ull;
+    };
+    uint64_t count = 0;
+    uint64_t sum = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(m_k8sDir), ec)) {
+        if (entry.is_directory(ec)) continue;
+        std::wstring fname = entry.path().filename().wstring();
+        if (!HasYamlExt(fname) || _wcsicmp(fname.c_str(), kExportFileName) == 0) continue;
+        uint64_t itemHash = 2166136261u;
+        for (wchar_t ch : fname) {
+            itemHash ^= (uint64_t)towlower(ch);
+            itemHash *= 16777619u;
+        }
+        const auto sz = (uint64_t)entry.file_size(ec);
+        const auto wt = (uint64_t)entry.last_write_time(ec).time_since_epoch().count();
+        itemHash ^= (sz << 1) ^ (wt << 7);
+        sum += itemHash;
+        ++count;
+    }
+    mix(count);
+    mix(sum);
+    return hash;
+}
+
+bool K8sManager::RefreshIfChanged() {
+    if (m_k8sDir.empty()) return false;
+    const uint64_t cur = ComputeDirStamp();
+    if (cur == m_dirStamp) return false;
+    RescanDir();
+    return true;
+}
+
+void K8sManager::SaveActiveChoice() const {
+    if (m_k8sDir.empty() || m_kubeconfigs.empty()) return;
+    const std::filesystem::path activeFile = std::filesystem::path(m_k8sDir) / ".active";
+    const std::wstring fname = std::filesystem::path(m_kubeconfigs[0].path).filename().wstring();
+    WriteWholeFile(activeFile.wstring(), WideToUtf8(fname));
+}
+
+void K8sManager::LoadActiveChoice() {
+    if (m_k8sDir.empty()) return;
+    const std::filesystem::path activeFile = std::filesystem::path(m_k8sDir) / ".active";
+    std::string raw;
+    if (!ReadWholeFile(activeFile.wstring(), raw)) return;
+    while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r' || raw.back() == ' ')) raw.pop_back();
+    if (!raw.empty()) {
+        m_activePath = FullPathOf((std::filesystem::path(m_k8sDir) / Utf8ToWide(raw)).wstring());
+    }
+}
+
 void K8sManager::RescanDir() {
+    if (m_activePath.empty() && !m_kubeconfigs.empty()) {
+        m_activePath = m_kubeconfigs[0].path;
+    }
+    if (m_activePath.empty()) {
+        LoadActiveChoice();
+    }
+
     m_resources.clear();
     m_loadedFiles.clear();
     m_kubeconfigs.clear();
@@ -429,10 +515,11 @@ void K8sManager::RescanDir() {
     if (m_k8sDir.empty()) return;
 
     std::vector<std::wstring> names;
+#if defined(_WIN32)
     WIN32_FIND_DATAW fd{};
     std::wstring searchPattern = m_k8sDir + L"\\*.*";
     HANDLE h = FindFirstFileW(searchPattern.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) { m_dirStamp = ComputeDirStamp(); return; }
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         std::wstring fname = fd.cFileName;
@@ -440,6 +527,15 @@ void K8sManager::RescanDir() {
         names.push_back(std::move(fname));
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+#else
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::path(m_k8sDir), ec)) {
+        if (entry.is_directory(ec)) continue;
+        std::wstring fname = entry.path().filename().wstring();
+        if (!HasYamlExt(fname) || _wcsicmp(fname.c_str(), kExportFileName) == 0) continue;
+        names.push_back(std::move(fname));
+    }
+#endif
 
     // KUBECONFIG sirasi (current-context'i ilk dosya belirler) dosya sisteminden bagimsiz olsun
     std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) {
@@ -447,13 +543,28 @@ void K8sManager::RescanDir() {
     });
 
     for (const auto& fname : names) {
-        const std::wstring fullPath = m_k8sDir + L"\\" + fname;
+        const std::wstring fullPath = (std::filesystem::path(m_k8sDir) / fname).wstring();
         m_loadedFiles.push_back(fullPath);
         std::string raw;
         if (ReadWholeFile(fullPath, raw)) {
             ParseYamlContent(DecodeYamlText(raw), WideToUtf8(fname), fullPath);
         }
     }
+
+    if (!m_activePath.empty() && m_kubeconfigs.size() > 1) {
+        for (size_t i = 0; i < m_kubeconfigs.size(); ++i) {
+            if (_wcsicmp(m_kubeconfigs[i].path.c_str(), m_activePath.c_str()) == 0) {
+                if (i > 0) {
+                    std::rotate(m_kubeconfigs.begin(), m_kubeconfigs.begin() + i, m_kubeconfigs.begin() + i + 1);
+                }
+                break;
+            }
+        }
+    }
+    if (!m_kubeconfigs.empty()) {
+        m_activePath = m_kubeconfigs[0].path;
+    }
+    m_dirStamp = ComputeDirStamp();
 }
 
 void K8sManager::ParseYamlContent(const std::string& content, const std::string& sourceName,
@@ -499,7 +610,7 @@ bool K8sManager::ImportYamlFile(const std::wstring& filePath, std::wstring* err)
         return false;
     }
 
-    std::wstring dest = m_k8sDir + L"\\" + fname;
+    std::wstring dest = (std::filesystem::path(m_k8sDir) / fname).wstring();
     bool write = true;
     if (_wcsicmp(FullPathOf(filePath).c_str(), FullPathOf(dest).c_str()) == 0) {
         write = (raw != content);   // zaten klasorde; yalnizca kodlama UTF-8'e cevrilir
@@ -508,9 +619,9 @@ bool K8sManager::ImportYamlFile(const std::wstring& filePath, std::wstring* err)
         // kumenin "config"i) uzerine yazma: ad-1.yaml, ad-2.yaml... Icerigi ayni olan
         // bulunursa zaten ice aktarilmistir, kopya birakilmaz.
         const size_t dot = fname.rfind(L'.');
-        const std::wstring stem = fname.substr(0, dot);
-        const std::wstring ext = fname.substr(dot);
-        for (int n = 1; GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES; ++n) {
+        const std::wstring stem = (dot == std::wstring::npos) ? fname : fname.substr(0, dot);
+        const std::wstring ext = (dot == std::wstring::npos) ? L"" : fname.substr(dot);
+        for (int n = 1; std::filesystem::exists(std::filesystem::path(dest)); ++n) {
             std::string existing;
             if (ReadWholeFile(dest, existing) && DecodeYamlText(existing) == content) {
                 write = false;
@@ -520,7 +631,7 @@ bool K8sManager::ImportYamlFile(const std::wstring& filePath, std::wstring* err)
                 if (err) *err = L"K8s klasorunde bos dosya adi bulunamadi: " + fname;
                 return false;
             }
-            dest = m_k8sDir + L"\\" + stem + L"-" + std::to_wstring(n) + ext;
+            dest = (std::filesystem::path(m_k8sDir) / (stem + L"-" + std::to_wstring(n) + ext)).wstring();
         }
     }
     if (write) {
@@ -530,8 +641,30 @@ bool K8sManager::ImportYamlFile(const std::wstring& filePath, std::wstring* err)
         }
     }
 
+    if (probe.isKubeconfig) {
+        m_activePath = FullPathOf(dest);
+    }
+
     // Bellege eklemek yerine klasoru bastan oku: yeniden ice aktarma cift kayit uretmesin
     RescanDir();
+    if (probe.isKubeconfig) {
+        SaveActiveChoice();
+    }
+    return true;
+}
+
+bool K8sManager::RemoveKubeconfig(size_t index) {
+    if (index >= m_kubeconfigs.size()) return false;
+    const std::wstring victim = m_kubeconfigs[index].path;
+    std::error_code ec;
+    if (!std::filesystem::remove(std::filesystem::path(victim), ec) && ec) {
+        return false;
+    }
+    if (_wcsicmp(m_activePath.c_str(), victim.c_str()) == 0) {
+        m_activePath.clear();
+    }
+    RescanDir();
+    SaveActiveChoice();
     return true;
 }
 
@@ -541,7 +674,8 @@ bool K8sManager::ExportInventory(const Inventory& inv, const std::wstring& outpu
 
 bool K8sManager::ExportInventory(const Inventory& inv, const std::vector<ConnectionNode>& nodes,
                                  const std::wstring& outputPath, std::wstring* err) {
-    std::ofstream ofs(outputPath);
+    const std::filesystem::path outPath(outputPath);
+    std::ofstream ofs(outPath);
     if (!ofs.is_open()) {
         if (err) *err = L"Disa aktarma dosyasi olusturulamadi: " + outputPath;
         return false;
@@ -550,7 +684,11 @@ bool K8sManager::ExportInventory(const Inventory& inv, const std::vector<Connect
     auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
     char timeBuf[64]{};
+#if defined(_WIN32)
     ctime_s(timeBuf, sizeof(timeBuf), &now);
+#else
+    ctime_r(&now, timeBuf);
+#endif
 
     ofs << "# ========================================================\n"
         << "#  FullTerminal Kubernetes Manifest Export\n"
@@ -651,7 +789,11 @@ std::string K8sManager::ExecCommand(const K8sResource& r) {
     if (!IsDnsSubdomain(r.name) || !IsDnsLabel(r.ns)) return {};
     // Pod eski kubectl surumleriyle de calissin diye yalin adla, digerleri TYPE/NAME ile
     const std::string ref = (r.kind == "Pod") ? r.name : (std::string(token) + "/" + r.name);
+#if defined(_WIN32)
     return "kubectl.exe exec -it -n " + QuoteArgU8(r.ns) + " " + QuoteArgU8(ref) + " -- sh";
+#else
+    return "kubectl exec -it -n " + QuoteArgU8(r.ns) + " " + QuoteArgU8(ref) + " -- sh";
+#endif
 }
 
 std::vector<ConnectionNode> K8sManager::BuildNodes() const {
@@ -678,59 +820,113 @@ std::vector<ConnectionNode> K8sManager::BuildNodes() const {
     return out;
 }
 
-std::vector<std::pair<std::wstring, std::wstring>> K8sManager::TerminalEnv(bool wsl) const {
-    std::vector<std::pair<std::wstring, std::wstring>> env;
-    if (m_kubeconfigs.empty()) return env;
+std::wstring K8sManager::KubeconfigEnvValue(bool wsl) const {
+    if (m_kubeconfigs.empty()) return {};
 
+#if !defined(_WIN32)
+    (void)wsl;
+    // Yalnizca secili (aktif) tek kubeconfig dosyasini dondur:
+    // 40+ k3s dosyasi oldugunda tumunu ':' ile birlestirmek hem terminalde devasa
+    // komut basar hem de ayni "default" context adlarinin cakismasina yol acar.
+    return m_kubeconfigs[0].path;
+#else
     if (!wsl) {
-        std::wstring list;
-        for (const auto& k : m_kubeconfigs) {
-            if (!list.empty()) list += L';';
-            list += k.path;
-        }
-        // Kullanicinin kendi kubeconfig'i gizlenmesin diye sona eklenir; kubectl
-        // birlestirirken current-context'i ilk dosyadan (eklenenlerden) alir.
-        std::wstring existing = GetEnv(L"KUBECONFIG");
-        if (existing.empty()) {
-            const std::wstring def = UserHomeDir() + L"\\.kube\\config";
-            const DWORD a = GetFileAttributesW(def.c_str());
-            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) existing = def;
-        }
-        if (!existing.empty()) list += L';' + existing;
-        env.emplace_back(L"KUBECONFIG", std::move(list));
-        return env;
+        return m_kubeconfigs[0].path;
     }
+    return ToWslPath(m_kubeconfigs[0].path);
+#endif
+}
 
-    std::wstring list;
+std::wstring K8sManager::ResolveKubeconfigPath(const std::wstring& savedPath) const {
+    if (savedPath.empty()) return {};
     for (const auto& k : m_kubeconfigs) {
-        const std::wstring p = ToWslPath(k.path);
-        if (p.empty()) continue;
-        if (!list.empty()) list += L':';
-        list += p;
+        if (_wcsicmp(k.path.c_str(), savedPath.c_str()) == 0) {
+            return k.path;
+        }
     }
+    const std::wstring savedName = std::filesystem::path(savedPath).filename().wstring();
+    if (!savedName.empty()) {
+        for (const auto& k : m_kubeconfigs) {
+            const std::wstring kName = std::filesystem::path(k.path).filename().wstring();
+            if (_wcsicmp(kName.c_str(), savedName.c_str()) == 0) {
+                return k.path;
+            }
+        }
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(std::filesystem::path(savedPath), ec) && !ec) {
+        return FullPathOf(savedPath);
+    }
+    return {};
+}
+
+std::string K8sManager::ShellExportCommandForPath(const std::wstring& kubeconfigPath, bool fishShell) {
+    if (kubeconfigPath.empty()) return {};
+    const std::string val = WideToUtf8(kubeconfigPath);
+#if defined(_WIN32)
+    (void)fishShell;
+    std::string esc;
+    for (char c : val) {
+        if (c == '\'') esc += "''";
+        else esc.push_back(c);
+    }
+    return "$env:KUBECONFIG='" + esc + "'";
+#else
+    std::string esc;
+    for (char c : val) {
+        if (c == '\'') esc += "'\\''";
+        else esc.push_back(c);
+    }
+    if (fishShell) return "set -gx KUBECONFIG '" + esc + "'";
+    return "export KUBECONFIG='" + esc + "'";
+#endif
+}
+
+std::string K8sManager::ShellExportCommand(bool fishShell) const {
+    return ShellExportCommandForPath(KubeconfigEnvValue(false), fishShell);
+}
+
+std::vector<std::pair<std::wstring, std::wstring>> K8sManager::TerminalEnvForPath(const std::wstring& kubeconfigPath, bool wsl) const {
+    std::vector<std::pair<std::wstring, std::wstring>> env;
+    const std::wstring resolved = ResolveKubeconfigPath(kubeconfigPath);
+    if (resolved.empty()) return env;
+
+#if defined(_WIN32)
+    std::wstring list = wsl ? ToWslPath(resolved) : resolved;
+#else
+    (void)wsl;
+    std::wstring list = resolved;
+#endif
     if (list.empty()) return env;
     env.emplace_back(L"KUBECONFIG", std::move(list));
 
-    // WSLENV: mevcut girdiler korunur; deger zaten Linux yolu oldugundan KUBECONFIG
-    // bayraksiz (/p, /l olmadan) iletilir, eski bayrakli girdisi atilir.
-    const std::wstring cur = GetEnv(L"WSLENV");
-    std::wstring wslenv;
-    size_t start = 0;
-    while (start < cur.size()) {
-        size_t colon = cur.find(L':', start);
-        if (colon == std::wstring::npos) colon = cur.size();
-        const std::wstring tok = cur.substr(start, colon - start);
-        const std::wstring name = tok.substr(0, tok.find(L'/'));
-        if (!tok.empty() && _wcsicmp(name.c_str(), L"KUBECONFIG") != 0) {
-            if (!wslenv.empty()) wslenv += L':';
-            wslenv += tok;
+#if defined(_WIN32)
+    if (wsl) {
+        const std::wstring cur = GetEnv(L"WSLENV");
+        std::wstring wslenv;
+        size_t start = 0;
+        while (start < cur.size()) {
+            size_t colon = cur.find(L':', start);
+            if (colon == std::wstring::npos) colon = cur.size();
+            const std::wstring tok = cur.substr(start, colon - start);
+            const std::wstring name = tok.substr(0, tok.find(L'/'));
+            if (!tok.empty() && _wcsicmp(name.c_str(), L"KUBECONFIG") != 0) {
+                if (!wslenv.empty()) wslenv += L':';
+                wslenv += tok;
+            }
+            start = colon + 1;
         }
-        start = colon + 1;
+        if (!wslenv.empty()) wslenv += L':';
+        wslenv += L"KUBECONFIG";
+        env.emplace_back(L"WSLENV", std::move(wslenv));
     }
-    if (!wslenv.empty()) wslenv += L':';
-    wslenv += L"KUBECONFIG";
-    env.emplace_back(L"WSLENV", std::move(wslenv));
+#endif
     return env;
+}
+
+std::vector<std::pair<std::wstring, std::wstring>> K8sManager::TerminalEnv(bool wsl) const {
+    if (m_kubeconfigs.empty()) return {};
+    return TerminalEnvForPath(m_kubeconfigs[0].path, wsl);
 }
 
 bool K8sManager::SetActiveKubeconfig(size_t index) {
@@ -739,6 +935,8 @@ bool K8sManager::SetActiveKubeconfig(size_t index) {
         std::rotate(m_kubeconfigs.begin(), m_kubeconfigs.begin() + index, m_kubeconfigs.begin() + index + 1);
     }
     m_activeKubeconfig = 0;
+    m_activePath = m_kubeconfigs[0].path;
+    SaveActiveChoice();
     return true;
 }
 
@@ -774,22 +972,30 @@ std::vector<std::wstring> K8sManager::KubeconfigFiles() const {
     return files;
 }
 
+std::wstring K8sManager::KubeContextSummaryForPath(const std::wstring& kubeconfigPath) const {
+    const std::wstring resolved = ResolveKubeconfigPath(kubeconfigPath);
+    if (resolved.empty()) return {};
+    const std::wstring activeFile = std::filesystem::path(resolved).filename().wstring();
+    for (const auto& k : m_kubeconfigs) {
+        if (_wcsicmp(k.path.c_str(), resolved.c_str()) != 0) continue;
+        if (k.currentContext.empty()) return activeFile;
+        for (const auto& c : k.contexts) {
+            if (c.name != k.currentContext) continue;
+            const std::string cluster = c.cluster.empty() ? c.name : c.cluster;
+            const std::wstring detail = Utf8ToWide(cluster + " / ns: " + (c.ns.empty() ? std::string("default") : c.ns));
+            if (m_kubeconfigs.size() > 1 || cluster == "default") {
+                return activeFile + L" (" + detail + L")";
+            }
+            return detail;
+        }
+        return activeFile + L" (" + Utf8ToWide(k.currentContext) + L")";
+    }
+    return activeFile;
+}
+
 std::wstring K8sManager::KubeContextSummary() const {
     if (m_kubeconfigs.empty()) return {};
-    // kubectl birlestirme kurali: current-context'i tanimlayan ilk dosya kazanir
-    std::string cur;
-    for (const auto& k : m_kubeconfigs) {
-        if (!k.currentContext.empty()) { cur = k.currentContext; break; }
-    }
-    if (cur.empty()) return L"current-context tanimli degil";
-    for (const auto& k : m_kubeconfigs) {
-        for (const auto& c : k.contexts) {
-            if (c.name != cur) continue;
-            const std::string cluster = c.cluster.empty() ? c.name : c.cluster;
-            return Utf8ToWide(cluster + " / namespace: " + (c.ns.empty() ? std::string("default") : c.ns));
-        }
-    }
-    return Utf8ToWide(cur + " (context bulunamadi)");
+    return KubeContextSummaryForPath(m_kubeconfigs[0].path);
 }
 
 } // namespace ft

@@ -1,4 +1,6 @@
 #include "render/Renderer.h"
+
+#if defined(_WIN32)
 #include "render/PlainTextHighlights.h"
 #include "ui/Theme.h"
 
@@ -890,3 +892,4 @@ bool Renderer::SaveScreenshot(const wchar_t* filename) {
 }
 
 } // namespace ft
+#endif // _WIN32

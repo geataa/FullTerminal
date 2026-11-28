@@ -1,13 +1,22 @@
 #include "model/SftpModel.h"
 #include "transport/pty/ConPty.h"
+#include "core/Platform.h"
 #include "core/Utf8.h"
 #include "core/Settings.h"
 #include "core/ShellProfiles.h"
 #include "core/I18n.h"
 #include "vt/VtParser.h"
 
+#if defined(_WIN32)
 #include <windows.h>
 #include <shlwapi.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#include <strings.h>
+#include <ctime>
+#endif
+#include <filesystem>
 #include <sstream>
 #include <fstream>
 #include <algorithm>
@@ -24,13 +33,13 @@ namespace {
 std::wstring FormatBytes(uint64_t bytes) {
     wchar_t buf[64];
     if (bytes < 1024) {
-        swprintf_s(buf, L"%.2f Bytes", (double)bytes);
+        swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%.2f Bytes", (double)bytes);
     } else if (bytes < 1024 * 1024) {
-        swprintf_s(buf, L"%.2f KB", (double)bytes / 1024.0);
+        swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%.2f KB", (double)bytes / 1024.0);
     } else if (bytes < 1024ULL * 1024 * 1024) {
-        swprintf_s(buf, L"%.2f MB", (double)bytes / (1024.0 * 1024.0));
+        swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%.2f MB", (double)bytes / (1024.0 * 1024.0));
     } else {
-        swprintf_s(buf, L"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
+        swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%.2f GB", (double)bytes / (1024.0 * 1024.0 * 1024.0));
     }
     return buf;
 }
@@ -95,7 +104,7 @@ std::string SftpError(const std::string& output) {
     return {};
 }
 
-// Tarihi "9/24/2026, 12:05 AM" seklinde bicimlendirir
+#if defined(_WIN32)
 std::wstring FormatFileTime(const FILETIME& ft) {
     SYSTEMTIME stUTC, stLocal;
     FileTimeToSystemTime(&ft, &stUTC);
@@ -112,12 +121,34 @@ std::wstring FormatFileTime(const FILETIME& ft) {
               hour, stLocal.wMinute, ampm);
     return buf;
 }
+#endif
+
+// Tarihi "9/24/2026, 12:05 AM" seklinde bicimlendirir
+std::wstring FormatTimeT(time_t t) {
+    tm ltm{};
+#if defined(_WIN32)
+    localtime_s(&ltm, &t);
+#else
+    localtime_r(&t, &ltm);
+#endif
+    int hour = ltm.tm_hour;
+    const wchar_t* ampm = (hour >= 12) ? L"PM" : L"AM";
+    if (hour == 0) hour = 12;
+    else if (hour > 12) hour -= 12;
+
+    wchar_t buf[64];
+    swprintf(buf, sizeof(buf) / sizeof(wchar_t), L"%d/%d/%d, %d:%02d %ls",
+             ltm.tm_mon + 1, ltm.tm_mday, ltm.tm_year + 1900,
+             hour, ltm.tm_min, ampm);
+    return buf;
+}
 
 } // namespace
 
 // ------------------------------------------------------------- LocalFileSystem
 
 std::wstring LocalFileSystem::DefaultPath() {
+#if defined(_WIN32)
     wchar_t buf[32768]{};
     DWORD len = GetCurrentDirectoryW(32768, buf);
     if (len > 0 && len < 32768) {
@@ -136,6 +167,11 @@ std::wstring LocalFileSystem::DefaultPath() {
         return cwd;
     }
     return L"C:\\";
+#else
+    const std::wstring home = UserHomeDir();
+    if (!home.empty()) return home;
+    return L"/";
+#endif
 }
 
 std::wstring LocalFileSystem::FormatFileSize(uint64_t bytes) {
@@ -155,6 +191,7 @@ std::wstring LocalFileSystem::GetFileKind(const std::wstring& name, bool isDir) 
 
 std::vector<std::wstring> LocalFileSystem::GetDrives() {
     std::vector<std::wstring> drives;
+#if defined(_WIN32)
     wchar_t buf[512]{};
     DWORD len = GetLogicalDriveStringsW(512, buf);
     if (len > 0 && len < 512) {
@@ -165,10 +202,19 @@ std::vector<std::wstring> LocalFileSystem::GetDrives() {
         }
     }
     if (drives.empty()) drives.push_back(L"C:\\");
+#else
+    drives.push_back(L"/");
+    const std::wstring home = UserHomeDir();
+    if (!home.empty()) drives.push_back(home);
+    drives.push_back(L"/tmp");
+    drives.push_back(L"/mnt");
+    drives.push_back(L"/media");
+#endif
     return drives;
 }
 
 std::vector<FileItem> LocalFileSystem::List(const std::wstring& path, std::wstring* err) {
+#if defined(_WIN32)
     std::vector<FileItem> items;
     if (err) err->clear();
     std::wstring p = path.empty() ? DefaultPath() : path;
@@ -229,6 +275,53 @@ std::vector<FileItem> LocalFileSystem::List(const std::wstring& path, std::wstri
     SortFileItems(items, SftpSortField::Name, true, false);
 
     return items;
+#else
+    std::vector<FileItem> items;
+    if (err) err->clear();
+    std::wstring p = path.empty() ? DefaultPath() : path;
+
+    std::filesystem::path dirPath(p);
+    std::error_code ec;
+    if (!std::filesystem::exists(dirPath, ec) || !std::filesystem::is_directory(dirPath, ec)) {
+        if (err) *err = L"Dizin acilamadi: " + path;
+        return items;
+    }
+
+    // Ust dizin elemani ".."
+    if (dirPath.has_parent_path() && dirPath.parent_path() != dirPath) {
+        FileItem up;
+        up.name = L"..";
+        up.path = dirPath.parent_path().wstring();
+        up.isDir = true;
+        up.kind = L"folder";
+        up.modified = L"--";
+        items.push_back(up);
+    }
+
+    for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec)) {
+        FileItem item;
+        item.name = entry.path().filename().wstring();
+        item.path = entry.path().wstring();
+        item.isDir = entry.is_directory(ec);
+        item.kind = GetFileKind(item.name, item.isDir);
+        if (!item.isDir) {
+            item.size = entry.file_size(ec);
+        }
+        auto ftime = entry.last_write_time(ec);
+        auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+            ftime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now()
+        );
+        std::time_t cftime = std::chrono::system_clock::to_time_t(sctp);
+        item.rawModified = cftime;
+        item.modified = FormatTimeT(cftime);
+
+        items.push_back(item);
+    }
+
+    SortFileItems(items, SftpSortField::Name, true, false);
+
+    return items;
+#endif
 }
 
 void SortFileItems(std::vector<FileItem>& items, SftpSortField field, bool ascending, bool isRemote) {
@@ -264,14 +357,23 @@ void SortFileItems(std::vector<FileItem>& items, SftpSortField field, bool ascen
 }
 
 bool LocalFileSystem::MakeDirectory(const std::wstring& path, std::wstring* err) {
+#if defined(_WIN32)
     if (::CreateDirectoryW(path.c_str(), nullptr)) return true;
     DWORD gle = GetLastError();
     if (gle == ERROR_ALREADY_EXISTS && (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) return true;
     if (err) *err = L"Klasor olusturulamadi (hata " + std::to_wstring(gle) + L")";
     return false;
+#else
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path), ec);
+    if (!ec) return true;
+    if (err) *err = L"Klasor olusturulamadi: " + Utf8ToWide(ec.message());
+    return false;
+#endif
 }
 
 bool LocalFileSystem::CreateEmptyFile(const std::wstring& path, std::wstring* err) {
+#if defined(_WIN32)
     HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -287,21 +389,41 @@ bool LocalFileSystem::CreateEmptyFile(const std::wstring& path, std::wstring* er
         }
     }
     return false;
+#else
+    const std::string u8 = WideToUtf8(path);
+    const int fd = ::open(u8.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ::close(fd);
+        return true;
+    }
+    if (err) {
+        if (errno == EEXIST) {
+            *err = L"Dosya zaten mevcut / File already exists.";
+        } else {
+            *err = L"Dosya olusturulamadi: " + Utf8ToWide(strerror(errno));
+        }
+    }
+    return false;
+#endif
 }
 
 bool LocalFileSystem::DeleteItem(const std::wstring& path, bool isDir, std::wstring* err) {
+    std::error_code ec;
     if (isDir) {
-        if (::RemoveDirectoryW(path.c_str())) return true;
+        std::filesystem::remove_all(std::filesystem::path(path), ec);
     } else {
-        if (::DeleteFileW(path.c_str())) return true;
+        std::filesystem::remove(std::filesystem::path(path), ec);
     }
-    if (err) *err = L"Silinemedi (hata " + std::to_wstring(GetLastError()) + L")";
+    if (!ec) return true;
+    if (err) *err = L"Silinemedi: " + Utf8ToWide(ec.message());
     return false;
 }
 
 bool LocalFileSystem::Rename(const std::wstring& oldPath, const std::wstring& newPath, std::wstring* err) {
-    if (::MoveFileW(oldPath.c_str(), newPath.c_str())) return true;
-    if (err) *err = L"Yeniden adlandirilamadi (hata " + std::to_wstring(GetLastError()) + L")";
+    std::error_code ec;
+    std::filesystem::rename(std::filesystem::path(oldPath), std::filesystem::path(newPath), ec);
+    if (!ec) return true;
+    if (err) *err = L"Yeniden adlandirilamadi: " + Utf8ToWide(ec.message());
     return false;
 }
 
@@ -480,7 +602,11 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
 
     const std::wstring cmd = BuildSftpCommand();
     if (cmd.empty()) {
+#if defined(_WIN32)
         if (err) *err = L"sftp.exe bulunamadi.";
+#else
+        if (err) *err = L"sftp bulunamadi (openssh-client paketi kurulu mu?).";
+#endif
         return -1;
     }
 
@@ -867,10 +993,15 @@ std::vector<FileItem> RemoteSftpFileSystem::List(const std::wstring& path, std::
                 };
                 int mon = 0;
                 for (int mi = 0; mi < 12; ++mi) {
+#if defined(_WIN32)
                     if (_stricmp(month.c_str(), kMonths[mi]) == 0) { mon = mi + 1; break; }
+#else
+                    if (strcasecmp(month.c_str(), kMonths[mi]) == 0) { mon = mi + 1; break; }
+#endif
                 }
                 int d = 0;
                 try { d = std::stoi(day); } catch (...) { d = 0; }
+#if defined(_WIN32)
                 SYSTEMTIME nowSt{};
                 GetLocalTime(&nowSt);
                 int yr = nowSt.wYear;
@@ -902,6 +1033,40 @@ std::vector<FileItem> RemoteSftpFileSystem::List(const std::wstring& path, std::
                         item.rawModified = static_cast<int64_t>(uli.QuadPart);
                     }
                 }
+#else
+                std::time_t nowSec = std::time(nullptr);
+                tm nowTm{};
+                localtime_r(&nowSec, &nowTm);
+                int yr = nowTm.tm_year + 1900;
+                int nowMon = nowTm.tm_mon + 1;
+                int nowDay = nowTm.tm_mday;
+                int hr = 0, mn = 0;
+                const size_t colon = timeOrYear.find(':');
+                if (colon != std::string::npos) {
+                    try {
+                        hr = std::stoi(timeOrYear.substr(0, colon));
+                        mn = std::stoi(timeOrYear.substr(colon + 1));
+                    } catch (...) { hr = 0; mn = 0; }
+                    if (mon > nowMon || (mon == nowMon && d > nowDay + 1)) {
+                        yr -= 1;
+                    }
+                } else {
+                    try { yr = std::stoi(timeOrYear); } catch (...) {}
+                }
+                if (mon >= 1 && mon <= 12 && d >= 1 && d <= 31 && yr >= 1970) {
+                    tm tmv{};
+                    tmv.tm_year = yr - 1900;
+                    tmv.tm_mon = mon - 1;
+                    tmv.tm_mday = d;
+                    tmv.tm_hour = std::clamp(hr, 0, 23);
+                    tmv.tm_min = std::clamp(mn, 0, 59);
+                    tmv.tm_isdst = -1;
+                    const std::time_t parsed = mktime(&tmv);
+                    if (parsed != (std::time_t)-1) {
+                        item.rawModified = static_cast<int64_t>(parsed);
+                    }
+                }
+#endif
             }
 
             if (item.name == L"..") {
@@ -955,6 +1120,7 @@ bool RemoteSftpFileSystem::MakeDirectory(const std::wstring& path, std::wstring*
 
 bool RemoteSftpFileSystem::CreateEmptyFile(const std::wstring& path, std::wstring* err) {
     InvalidateCache();
+#if defined(_WIN32)
     wchar_t tempDirBuf[MAX_PATH]{};
     DWORD n = GetTempPathW(MAX_PATH, tempDirBuf);
     if (!n || n >= MAX_PATH) {
@@ -973,6 +1139,25 @@ bool RemoteSftpFileSystem::CreateEmptyFile(const std::wstring& path, std::wstrin
         return false;
     }
     ::CloseHandle(h);
+#else
+    std::error_code ec;
+    const std::filesystem::path tmpDirPath = std::filesystem::temp_directory_path(ec);
+    if (ec || tmpDirPath.empty()) {
+        if (err) *err = L"Temp directory unavailable.";
+        return false;
+    }
+    std::wstring tempDir = tmpDirPath.wstring();
+    while (tempDir.size() > 1 && tempDir.back() == L'/') tempDir.pop_back();
+    const std::wstring tempName = L"ft_empty_" + std::to_wstring((long)getpid()) + L"_" +
+                                  std::to_wstring(GetTickCount64()) + L".tmp";
+    const std::filesystem::path tempFullPath = tmpDirPath / WideToUtf8(tempName);
+    const int fd = ::open(tempFullPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (err) *err = L"Could not stage empty file.";
+        return false;
+    }
+    ::close(fd);
+#endif
 
     std::wstring remoteDir = L".";
     std::wstring remoteName = path;
@@ -989,7 +1174,11 @@ bool RemoteSftpFileSystem::CreateEmptyFile(const std::wstring& path, std::wstrin
 
     std::string out;
     const int code = RunSftpBatch(batch, out, err);
+#if defined(_WIN32)
     ::DeleteFileW(tempFull.c_str());
+#else
+    std::filesystem::remove(tempFullPath, ec);
+#endif
     return code == 0;
 }
 
@@ -1048,8 +1237,14 @@ bool RemoteSftpFileSystem::Download(const std::wstring& remoteFile, const std::w
 
     // An already-existing destination is not evidence of a successful download.
     if (code != 0) return false;
+#if defined(_WIN32)
     const DWORD attr = GetFileAttributesW(localDest.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES || bool(attr & FILE_ATTRIBUTE_DIRECTORY) != isDir) {
+#else
+    std::error_code ec;
+    const std::filesystem::path dest(WideToUtf8(localDest));
+    if (!std::filesystem::exists(dest, ec) || std::filesystem::is_directory(dest, ec) != isDir) {
+#endif
         if (err) *err = L"Download completed without the expected destination.";
         return false;
     }

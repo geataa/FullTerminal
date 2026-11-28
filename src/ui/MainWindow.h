@@ -18,7 +18,7 @@
 #include "services/SwarmWorkspace.h"
 #include "services/SessionReplayer.h"
 
-#include <windows.h>
+#include "core/Platform.h"
 #include <memory>
 #include <vector>
 #include <string>
@@ -44,6 +44,9 @@ public:
     void ForceRender() { Render(); }
     void ClearToast() { m_toast.clear(); m_toastUntil = 0; }
     bool OpenRecording(const std::wstring& path);
+#if !defined(_WIN32)
+    void RunLinuxLoop();
+#endif
 
 private:
     friend class WindowPresentationTest;
@@ -162,11 +165,16 @@ private:
     void RefreshHubNodes(bool probeSlow = true);
     void StartHubProbe();
     bool ApplyK8sEnv(ShellProfile& p) const;   // yeni yerel terminale KUBECONFIG
+    bool ImportYamlViaDialog();
+    size_t ExportKubeconfigToTerminals(bool onlyActiveTab = false, bool onlyIdlePrompt = false, const std::wstring& explicitPath = L"");
     void CloseTab(size_t index);
     void SelectTab(size_t index);
     void NewSftpTab(const Host* host = nullptr);
     bool NewK8sTab();
     TerminalTab* Active();
+    std::wstring TabTitle(size_t tabIdx) const;
+    std::wstring TabCustomTitle(size_t tabIdx) const;
+    void SetTabCustomTitle(size_t tabIdx, const std::wstring& title);
 
     // Oturum Kaliciligi ve Kurtarma (Session Persistence)
     bool SaveSession();
@@ -465,6 +473,25 @@ private:
     bool        m_renamingTab = false;
     size_t      m_renameTabIdx = 0;
     std::wstring m_renameTabText;
+
+#if !defined(_WIN32)
+    // X11 penceresi (MainWindow_Linux.cpp)
+    void LinuxDestroy();
+    void LinuxOnDpiChanged(UINT dpi);
+    int  LinuxHitResizeDir(int x, int y) const;
+    void LinuxUpdateCursor(int x, int y);
+    bool LinuxHandleXdnd(void* xevent);      // XEvent*; tuketildiyse true
+    void LinuxSysCommand(UINT sc);           // Alt+Bosluk menusu secimi
+    int  m_lnxCursor = -1;
+    bool m_lnxResizing = false;
+    int  m_lnxResizeDir = -1;
+    POINT m_lnxResizeStartMouse{};
+    RECT  m_lnxResizeStartRect{};
+    int  m_lnxHttpPid = -1;          // --mcp-http alt sureci
+    void StopLinuxMcpHttp(int waitMs);
+    bool m_lnxIconic = false;
+    bool m_lnxF4Down = false;
+#endif
 };
 
 } // namespace ft
