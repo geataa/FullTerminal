@@ -437,12 +437,14 @@ class WindowPresentationTest {
             assert(w.m_tabs[2]->KubeconfigPath() == pathC);
 
             pumpPty(180);
+            assert(w.m_tabs.size() == 3);
             for (size_t i = 0; i < 3; ++i) {
                 w.m_tabs[i]->Write("basename \"$KUBECONFIG\"\r");
             }
             bool gotA = false, gotB = false, gotC = false;
             for (int attempt = 0; attempt < 40 && !(gotA && gotB && gotC); ++attempt) {
                 pumpPty(40);
+                assert(w.m_tabs.size() == 3);
                 gotA = w.m_tabs[0]->screen().TextInRange(0, 0, 79, 23).find("cluster-a.yaml") != std::string::npos;
                 gotB = w.m_tabs[1]->screen().TextInRange(0, 0, 79, 23).find("cluster-b.yaml") != std::string::npos;
                 gotC = w.m_tabs[2]->screen().TextInRange(0, 0, 79, 23).find("cluster-c.yaml") != std::string::npos;

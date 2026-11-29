@@ -127,42 +127,48 @@ void SessionDaemon::DaemonPipeLoop() {
             }
         }
         DisconnectNamedPipe(pipe); CloseHandle(pipe);
+        if (m_shutdown) break;
     }
 }
 bool SessionDaemon::Request(const json::Value& request, json::Value& response, bool startIfMissing) {
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    bool launched = false;
-    for (int i = 0; i < 100; ++i) {
-        pipe = CreateFileW(pipeio::DaemonName().c_str(), GENERIC_READ | GENERIC_WRITE, 0,
-            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        if (pipe != INVALID_HANDLE_VALUE) break;
-        DWORD error = GetLastError();
-        if (error == ERROR_ACCESS_DENIED) return false;
-        if (error == ERROR_FILE_NOT_FOUND && !launched) {
-            if (!startIfMissing) return false;
-            wchar_t exe[32768]{}; GetModuleFileNameW(nullptr, exe, 32768);
-            std::wstring command = L"\"" + std::wstring(exe) + L"\" --daemon";
-            STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION pi{};
-            if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-                nullptr, nullptr, &si, &pi)) return false;
-            CloseHandle(pi.hThread); CloseHandle(pi.hProcess); launched = true;
+    const int maxAttempts = startIfMissing ? 4 : 1;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+        bool launched = false;
+        for (int i = 0; i < 100; ++i) {
+            pipe = CreateFileW(pipeio::DaemonName().c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (pipe != INVALID_HANDLE_VALUE) break;
+            DWORD error = GetLastError();
+            if (error == ERROR_ACCESS_DENIED) return false;
+            if (error == ERROR_FILE_NOT_FOUND && (!launched || (i > 0 && i % 25 == 0))) {
+                if (!startIfMissing) return false;
+                wchar_t exe[32768]{}; GetModuleFileNameW(nullptr, exe, 32768);
+                std::wstring command = L"\"" + std::wstring(exe) + L"\" --daemon";
+                STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+                PROCESS_INFORMATION pi{};
+                if (!CreateProcessW(exe, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+                    nullptr, nullptr, &si, &pi)) return false;
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess); launched = true;
+            }
+            WaitNamedPipeW(pipeio::DaemonName().c_str(), 50); Sleep(20);
         }
-        WaitNamedPipeW(pipeio::DaemonName().c_str(), 50); Sleep(20);
+        if (pipe == INVALID_HANDLE_VALUE) return false;
+        std::string data = request.dump();
+        uint32_t size = static_cast<uint32_t>(data.size());
+        bool ok = size <= pipeio::MaxFrame && pipeio::Transfer(pipe, &size, sizeof(size), true, nullptr) &&
+            pipeio::Transfer(pipe, data.data(), size, true, nullptr) &&
+            pipeio::Transfer(pipe, &size, sizeof(size), false, nullptr) && size <= pipeio::MaxFrame;
+        if (ok) {
+            data.resize(size);
+            ok = pipeio::Transfer(pipe, data.data(), size, false, nullptr);
+            if (ok) response = json::Value::parse(data, &ok);
+        }
+        CloseHandle(pipe);
+        if (ok) return true;
+        if (attempt + 1 < maxAttempts) Sleep(30);
     }
-    if (pipe == INVALID_HANDLE_VALUE) return false;
-    std::string data = request.dump();
-    uint32_t size = static_cast<uint32_t>(data.size());
-    bool ok = size <= pipeio::MaxFrame && pipeio::Transfer(pipe, &size, sizeof(size), true, nullptr) &&
-        pipeio::Transfer(pipe, data.data(), size, true, nullptr) &&
-        pipeio::Transfer(pipe, &size, sizeof(size), false, nullptr) && size <= pipeio::MaxFrame;
-    if (ok) {
-        data.resize(size);
-        ok = pipeio::Transfer(pipe, data.data(), size, false, nullptr);
-        if (ok) response = json::Value::parse(data, &ok);
-    }
-    CloseHandle(pipe);
-    return ok;
+    return false;
 }
 int SessionDaemon::RunStandalone() {
     std::wstring name = L"Local\\FullTerminal.Daemon." + pipeio::Scope();
@@ -176,8 +182,8 @@ int SessionDaemon::RunStandalone() {
         if (!daemon.ListSessions().empty()) emptySince = GetTickCount64();
         if (GetTickCount64() - emptySince > 60000) break;
     }
-    CloseHandle(mutex);
     daemon.StopDaemonPipe();
+    CloseHandle(mutex);
     return 0;
 }
 } // namespace ft
