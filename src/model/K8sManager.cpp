@@ -93,6 +93,25 @@ bool HasYamlExt(const std::wstring& fname) {
     return ext == L".yaml" || ext == L".yml" || ext == L".kubeconfig" || ext == L".conf";
 }
 
+bool SafeK8sBasename(const std::wstring& fname, std::wstring* err) {
+    if (fname.empty() || fname.size() > 128) {
+        if (err) *err = L"Gecersiz dosya adi (bos veya 128 karakterden uzun).";
+        return false;
+    }
+    if (fname.front() == L'.' || fname.find(L"..") != std::wstring::npos) {
+        if (err) *err = L"Gecersiz dosya adi ('.' ile baslayamaz veya '..' iceremez).";
+        return false;
+    }
+    for (wchar_t c : fname) {
+        if (c < 0x20 || c == 0x7F || c == L'/' || c == L'\\' || c == L':' ||
+            c == L'*' || c == L'?' || c == L'"' || c == L'<' || c == L'>' || c == L'|') {
+            if (err) *err = L"Dosya adinda gecersiz karakter.";
+            return false;
+        }
+    }
+    return true;
+}
+
 std::wstring FullPathOf(const std::wstring& p) {
 #if defined(_WIN32)
     DWORD n = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
@@ -650,6 +669,104 @@ bool K8sManager::ImportYamlFile(const std::wstring& filePath, std::wstring* err)
     if (probe.isKubeconfig) {
         SaveActiveChoice();
     }
+    return true;
+}
+
+bool K8sManager::ImportYamlContent(const std::wstring& filename, const std::string& rawContent,
+                                   bool overwrite, std::wstring* savedPath, std::wstring* err) {
+    if (m_k8sDir.empty()) {
+        if (err) *err = L"K8s klasoru hazir degil.";
+        return false;
+    }
+    if (rawContent.empty()) {
+        if (err) *err = L"YAML icerigi bos.";
+        return false;
+    }
+    if (rawContent.size() > 2u * 1024 * 1024) {
+        if (err) *err = L"YAML icerigi 2 MiB sinirini asiyor.";
+        return false;
+    }
+    std::wstring fname = filename;
+    if (!SafeK8sBasename(fname, err)) {
+        return false;
+    }
+    if (!HasYamlExt(fname)) fname += L".yaml";
+    if (_wcsicmp(fname.c_str(), kExportFileName) == 0) fname = L"imported-" + fname;
+
+    const std::string content = DecodeYamlText(rawContent);
+    ParsedYaml probe;
+    ParseYamlText(content, WideToUtf8(fname), probe);
+    if (probe.resources.empty() && !probe.isKubeconfig) {
+        if (err) *err = L"Dosyada gecerli Kubernetes kaynagi veya kubeconfig bulunamadi: " + fname;
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(m_k8sDir), ec);
+
+    std::wstring dest = (std::filesystem::path(m_k8sDir) / fname).wstring();
+    bool write = true;
+    if (!overwrite) {
+        const size_t dot = fname.rfind(L'.');
+        const std::wstring stem = (dot == std::wstring::npos) ? fname : fname.substr(0, dot);
+        const std::wstring ext = (dot == std::wstring::npos) ? L"" : fname.substr(dot);
+        for (int n = 1; std::filesystem::exists(std::filesystem::path(dest), ec); ++n) {
+            std::string existing;
+            if (ReadWholeFile(dest, existing) && DecodeYamlText(existing) == content) {
+                write = false;
+                break;
+            }
+            if (n > 999) {
+                if (err) *err = L"K8s klasorunde bos dosya adi bulunamadi: " + fname;
+                return false;
+            }
+            dest = (std::filesystem::path(m_k8sDir) / (stem + L"-" + std::to_wstring(n) + ext)).wstring();
+        }
+    }
+    if (write) {
+        if (!WriteWholeFile(dest, content)) {
+            if (err) *err = L"Dosya k8s klasorune yazilamadi: " + dest;
+            return false;
+        }
+    }
+
+    if (probe.isKubeconfig) {
+        m_activePath = FullPathOf(dest);
+    }
+
+    RescanDir();
+    if (probe.isKubeconfig) {
+        SaveActiveChoice();
+    }
+    if (savedPath) *savedPath = FullPathOf(dest);
+    return true;
+}
+
+bool K8sManager::RemoveYamlFile(const std::wstring& filename, std::wstring* err) {
+    if (m_k8sDir.empty()) {
+        if (err) *err = L"K8s klasoru hazir degil.";
+        return false;
+    }
+    if (!SafeK8sBasename(filename, err) || !HasYamlExt(filename)) {
+        if (err && err->empty()) *err = L"Gecersiz YAML dosya adi.";
+        return false;
+    }
+    const std::filesystem::path target = std::filesystem::path(m_k8sDir) / filename;
+    std::error_code ec;
+    if (!std::filesystem::exists(target, ec) || !std::filesystem::is_regular_file(target, ec)) {
+        if (err) *err = L"YAML dosyasi bulunamadi: " + filename;
+        return false;
+    }
+    const std::wstring fullTarget = FullPathOf(target.wstring());
+    if (!std::filesystem::remove(target, ec) || ec) {
+        if (err) *err = L"YAML dosyasi silinemedi: " + filename;
+        return false;
+    }
+    if (_wcsicmp(m_activePath.c_str(), fullTarget.c_str()) == 0) {
+        m_activePath.clear();
+    }
+    RescanDir();
+    SaveActiveChoice();
     return true;
 }
 

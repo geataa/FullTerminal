@@ -80,7 +80,13 @@ try:
     assert "ft_pane_read" in names and "ft_exec" not in names
     settings(readonly=False)
     status, body = request(rpc)
-    assert len(json.loads(body)["result"]["tools"]) == 11
+    assert len(json.loads(body)["result"]["tools"]) == 16
+    status, body = request({"jsonrpc": "2.0", "id": 10, "method": "prompts/list"})
+    assert status == 200 and len(json.loads(body)["result"]["prompts"]) == 4
+    status, body = request({"jsonrpc": "2.0", "id": 11, "method": "prompts/get", "params": {"name": "ft_connect_guide"}})
+    assert status == 200
+    prompt_text = json.loads(body)["result"]["messages"][0]["content"]["text"]
+    assert "ft_vault" in prompt_text and token not in prompt_text
     settings()
     assert request(rpc, extra={"Authorization": "Bearer wrong"})[0] == 401
     assert request(rpc, extra={"Origin": "https://untrusted.example"})[0] == 403
@@ -89,14 +95,21 @@ try:
     assert request(rpc, extra={"Host": "untrusted.example"})[0] == 403
     assert request(rpc, extra={"MCP-Protocol-Version": "invalid"})[0] == 400
     assert request(method="GET")[0] == 405
-    for tool, args in [("ft_exec", {"command": "echo forbidden"}), ("ft_session_record", {"action": "start"})]:
+    for tool, args in [
+        ("ft_exec", {"command": "echo forbidden"}),
+        ("ft_session_record", {"action": "start"}),
+        ("ft_snippet", {"action": "add", "title": "x", "command": "echo x"}),
+        ("ft_k8s", {"action": "add_yaml", "filename": "x.yaml", "content": "kind: Pod\nmetadata:\n  name: x\n"}),
+        ("ft_tunnel", {"action": "add", "name": "t", "host": "h"}),
+        ("ft_db", {"action": "add_profile", "name": "p", "engine": "sqlite"}),
+    ]:
         status, body = request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tool, "arguments": args}})
         assert status == 200 and json.loads(body)["result"]["isError"] is True
     assert request([rpc])[0] == 400
     settings(False)
     process.wait(timeout=5)
     assert process.returncode == 0
-    print("PASS: HTTP initialize, 11 tools, notification, token, origin, host, protocol, read-only, shutdown")
+    print("PASS: HTTP initialize, 16 tools, prompts, notification, token, origin, host, protocol, read-only, shutdown")
 finally:
     if process.poll() is None:
         process.terminate()

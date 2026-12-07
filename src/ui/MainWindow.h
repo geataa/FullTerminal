@@ -236,6 +236,10 @@ private:
     void HandleMcpPrompt(const json::Value& req, json::Value& resp);
     void HandleMcpRead(const json::Value& req, json::Value& resp);
     void HandleMcpFocus(const json::Value& req, json::Value& resp);
+    void HandleMcpSync(const json::Value& req, json::Value& resp);
+    void HandleMcpTunnel(const json::Value& req, json::Value& resp);
+    void HandleMcpWorkspace(const json::Value& req, json::Value& resp);
+    void HandleMcpK8sPush(const json::Value& req, json::Value& resp);
 
     void ShowProfileMenu(POINT screenPt);
     void ShowTerminalContextMenu(POINT screenPt);

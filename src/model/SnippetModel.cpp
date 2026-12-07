@@ -202,7 +202,8 @@ std::vector<std::wstring> SnippetModel::GetCategories() const {
 
 bool SnippetModel::AddSnippet(const std::wstring& title, const std::wstring& command,
                              const std::wstring& category, const std::wstring& description,
-                             bool isYaml, const std::wstring& yamlContent) {
+                             bool isYaml, const std::wstring& yamlContent,
+                             std::wstring* outId) {
     if (title.empty()) return false;
     if (!isYaml && command.empty()) return false;
     if (isYaml && yamlContent.empty() && command.empty()) return false;
@@ -222,6 +223,7 @@ bool SnippetModel::AddSnippet(const std::wstring& title, const std::wstring& com
         s.command = L"cat << 'EOF' | kubectl apply -f -\n" + s.yamlContent + L"\nEOF";
     }
 
+    if (outId) *outId = s.id;
     m_snippets.push_back(s);
     if (!m_dataDir.empty()) Save(m_dataDir);
     return true;

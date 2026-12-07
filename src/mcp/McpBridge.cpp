@@ -105,19 +105,14 @@ bool McpBridge::EnsureGuiRunning(int timeoutMs) {
     return IsGuiRunning();
 }
 
-bool McpBridge::CallGui(const json::Value& req, json::Value& resp, std::string& err) {
+namespace {
+
+bool SendRequestToRunningGui(const json::Value& req, json::Value& resp, std::string& err) {
 #if defined(_WIN32)
     HWND hwnd = FindOwnGui();
     if (!hwnd) {
-        if (!EnsureGuiRunning(2500)) {
-            err = "FullTerminal GUI calismiyor. Gorsel terminal orkestrasyon araclari (ft_pane_*) icin FullTerminal penceresini baslatin (veya bagimsiz komutlar icin ft_exec kullanin).";
-            return false;
-        }
-        hwnd = FindOwnGui();
-        if (!hwnd) {
-            err = "FullTerminal GUI penceresine baglanilamadi.";
-            return false;
-        }
+        err = "FullTerminal GUI penceresine baglanilamadi.";
+        return false;
     }
 
     const DWORD pid = GetCurrentProcessId();
@@ -184,13 +179,6 @@ bool McpBridge::CallGui(const json::Value& req, json::Value& resp, std::string& 
     }
     return true;
 #else
-    if (!IsGuiRunning()) {
-        if (!EnsureGuiRunning(2500)) {
-            err = "FullTerminal GUI calismiyor. Gorsel terminal orkestrasyon araclari (ft_pane_*) icin FullTerminal penceresini baslatin (veya bagimsiz komutlar icin ft_exec kullanin).";
-            return false;
-        }
-    }
-
     std::string sockPath = GetMcpGuiSocketPath();
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -246,6 +234,26 @@ bool McpBridge::CallGui(const json::Value& req, json::Value& resp, std::string& 
     }
     return true;
 #endif
+}
+
+} // namespace
+
+bool McpBridge::CallGuiIfRunning(const json::Value& req, json::Value& resp, std::string& err) {
+    if (!IsGuiRunning()) {
+        err = "FullTerminal GUI is not running.";
+        return false;
+    }
+    return SendRequestToRunningGui(req, resp, err);
+}
+
+bool McpBridge::CallGui(const json::Value& req, json::Value& resp, std::string& err) {
+    if (!IsGuiRunning()) {
+        if (!EnsureGuiRunning(2500)) {
+            err = "FullTerminal GUI calismiyor. Gorsel terminal orkestrasyon araclari (ft_pane_*) icin FullTerminal penceresini baslatin (veya bagimsiz komutlar icin ft_exec kullanin).";
+            return false;
+        }
+    }
+    return SendRequestToRunningGui(req, resp, err);
 }
 
 } // namespace ft

@@ -41,13 +41,15 @@ public:
     ~TunnelModel();
 
     void Load(const std::wstring& dataDir);
+    void ReloadPreservingRunning(const std::wstring& dataDir);
     void Save(const std::wstring& dataDir) const;
 
     std::vector<TunnelRule>& Rules() { return m_rules; }
     const std::vector<TunnelRule>& Rules() const { return m_rules; }
 
     bool AddRule(const std::wstring& name, const std::wstring& hostId,
-                 TunnelType type, int localPort, const std::wstring& remoteHost, int remotePort);
+                 TunnelType type, int localPort, const std::wstring& remoteHost, int remotePort,
+                 bool autoStart = false, std::wstring* outId = nullptr);
     bool DeleteRule(const std::wstring& id);
 
     bool StartTunnel(const std::wstring& id, std::wstring* err = nullptr);

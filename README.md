@@ -78,7 +78,7 @@ All heavy client engines (**OpenSSL 3.6.5**, **PostgreSQL `libpq` 18.7**, **Mari
 ### 🔄 Persistent Background PTY Daemon, Session Recording & MCP Bridge
 * Keeps local shells alive across GUI restarts (`--daemon`) via Windows named pipes or Linux UNIX sockets (`0600`), replaying up to **256 KiB** of scrollback.
 * Session recording and replay in `.ftrec` and Asciinema v2 `.cast` formats (`--replay`).
-* **11 MCP tools** over stdio (`--mcp`) and authenticated loopback HTTP (`--mcp-http`), paired with the **Agent Approval Ribbon** (`Ctrl+Shift+Y` / `Ctrl+Shift+N`) and **16-language UI**.
+* **16 MCP tools & native Prompts** over stdio (`--mcp`) and authenticated loopback HTTP (`--mcp-http`) for SSH Vault & keygen, snippets, Kubernetes YAML/kubeconfigs, SSH tunnels, SQL databases, visual pane orchestration with live GUI sync, **16-language AI Connection Prompt**, **Agent Approval Ribbon** (`Ctrl+Shift+Y` / `Ctrl+Shift+N`), and **16-language UI**.
 
 ---
 
@@ -87,7 +87,7 @@ All heavy client engines (**OpenSSL 3.6.5**, **PostgreSQL `libpq` 18.7**, **Mari
 ### Windows (MSVC / CMake / Ninja)
 Prerequisites: **Windows 10/11 SDK**, **Visual Studio 2022** (Desktop development with C++), **Git**, **CMake**, and **Python 3** (tests only).
 ```bat
-:: Build static native clients + FullTerminal.exe (outputs to root and bin\FullTerminal.exe)
+:: Build static native clients + FullTerminal.exe (outputs to FullTerminal.exe)
 build.bat
 
 :: Run full Windows CTest suite (20 suites under build\tests)

@@ -36,18 +36,8 @@ std::wstring GenerateId() {
     return buf;
 }
 
-} // namespace
-
-TunnelModel::TunnelModel(Inventory& inv) : m_inv(inv) {}
-
-TunnelModel::~TunnelModel() {
-    StopAll();
-}
-
-void TunnelModel::Load(const std::wstring& dataDir) {
-    m_dataDir = dataDir;
-    m_rules.clear();
-
+void ParseTunnelsIni(const std::wstring& dataDir, std::vector<TunnelRule>& out) {
+    out.clear();
     std::filesystem::path path = std::filesystem::path(dataDir) / "tunnels.ini";
     std::ifstream ifs(path);
     if (!ifs.is_open()) return;
@@ -64,7 +54,7 @@ void TunnelModel::Load(const std::wstring& dataDir) {
 
         if (wline == L"[tunnel]") {
             if (inRule && !cur.name.empty()) {
-                m_rules.push_back(cur);
+                out.push_back(cur);
             }
             cur = TunnelRule();
             inRule = true;
@@ -88,8 +78,63 @@ void TunnelModel::Load(const std::wstring& dataDir) {
     }
 
     if (inRule && !cur.name.empty()) {
-        m_rules.push_back(cur);
+        out.push_back(cur);
     }
+}
+
+} // namespace
+
+TunnelModel::TunnelModel(Inventory& inv) : m_inv(inv) {}
+
+TunnelModel::~TunnelModel() {
+    StopAll();
+}
+
+void TunnelModel::Load(const std::wstring& dataDir) {
+    m_dataDir = dataDir;
+    ParseTunnelsIni(dataDir, m_rules);
+}
+
+void TunnelModel::ReloadPreservingRunning(const std::wstring& dataDir) {
+    CheckStatus();
+    std::vector<TunnelRule> fresh;
+    ParseTunnelsIni(dataDir, fresh);
+
+    for (auto& oldR : m_rules) {
+        if (!oldR.running) continue;
+        bool transferred = false;
+        for (auto& newR : fresh) {
+            if (newR.id == oldR.id) {
+                newR.running = oldR.running;
+                newR.hProcess = oldR.hProcess;
+                newR.pid = oldR.pid;
+                newR.lastError = oldR.lastError;
+                transferred = true;
+                break;
+            }
+        }
+        if (!transferred) {
+#if defined(_WIN32)
+            if (oldR.hProcess) {
+                TerminateProcess(oldR.hProcess, 0);
+                CloseHandle(oldR.hProcess);
+                oldR.hProcess = nullptr;
+            }
+#else
+            if (oldR.pid > 0) {
+                kill(oldR.pid, SIGTERM);
+                waitpid(oldR.pid, nullptr, WNOHANG);
+            }
+            oldR.hProcess = nullptr;
+#endif
+        }
+        oldR.hProcess = nullptr;
+        oldR.running = false;
+        oldR.pid = 0;
+    }
+
+    m_dataDir = dataDir;
+    m_rules = std::move(fresh);
 }
 
 void TunnelModel::Save(const std::wstring& dataDir) const {
@@ -113,7 +158,8 @@ void TunnelModel::Save(const std::wstring& dataDir) const {
 }
 
 bool TunnelModel::AddRule(const std::wstring& name, const std::wstring& hostId,
-                         TunnelType type, int localPort, const std::wstring& remoteHost, int remotePort) {
+                         TunnelType type, int localPort, const std::wstring& remoteHost, int remotePort,
+                         bool autoStart, std::wstring* outId) {
     if (name.empty() || hostId.empty()) return false;
     TunnelRule r;
     r.id = GenerateId();
@@ -128,6 +174,8 @@ bool TunnelModel::AddRule(const std::wstring& name, const std::wstring& hostId,
     r.localPort = localPort > 0 ? localPort : 8080;
     r.remoteHost = remoteHost.empty() ? L"localhost" : remoteHost;
     r.remotePort = remotePort > 0 ? remotePort : 80;
+    r.autoStart = autoStart;
+    if (outId) *outId = r.id;
     m_rules.push_back(r);
 
     if (!m_dataDir.empty()) Save(m_dataDir);

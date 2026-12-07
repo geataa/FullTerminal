@@ -1,5 +1,6 @@
 #include "ui/MainWindowInternal.h"
 #include "core/Version.h"
+#include "mcp/McpPrompt.h"
 
 namespace ft {
 
@@ -2339,34 +2340,44 @@ void MainWindow::DrawHostsScreen(const D2D1_RECT_F& a) {
 
     // --- 5. AI / MCP Entegrasyon Bilgilendirme Kutusu ---
     cy += std::floor(16 * s);
-    const D2D1_RECT_F aiBox = D2D1::RectF(x0, cy, x1, cy + std::floor(86 * s));
+    const D2D1_RECT_F aiBox = D2D1::RectF(x0, cy, x1, cy + std::floor(98 * s));
     m_r.FillRound(aiBox, std::floor(8 * s), theme::Surface);
     m_r.Stroke(aiBox, theme::BorderHi, std::max(1.0f, std::floor(1 * s)));
     m_r.Fill(D2D1::RectF(aiBox.left, aiBox.top, aiBox.left + std::floor(4 * s), aiBox.bottom), theme::Ac());
 
+    const McpPromptUiStrings hubPromptUi = GetMcpPromptUiStrings(I18n::CurrentLang());
+    const float btnColW = std::floor(180 * s);
     m_r.Text(TrText(L"Artificial Intelligence (AI) and MCP Server Integration", L"Yapay Zeka (AI) ve MCP Sunucusu Entegrasyonu"),
              D2D1::RectF(aiBox.left + std::floor(18 * s), aiBox.top + std::floor(12 * s),
-                         aiBox.right - std::floor(180 * s), aiBox.top + std::floor(32 * s)),
+                         aiBox.right - btnColW - std::floor(24 * s), aiBox.top + std::floor(32 * s)),
              theme::TextHi, 13.0f * s, Renderer::Align::Left, true);
 
-    m_r.Text(TrText(L"FullTerminal is a stdio-based high performance MCP server for Claude Desktop, Cursor and Antigravity.\n4 compact tools: ft_systems, ft_exec, ft_fs, ft_vault. Permissions and approvals: Settings > MCP.",
-                    L"FullTerminal, Claude Desktop, Cursor ve Antigravity için stdio tabanlı yüksek hızlı bir MCP sunucusudur.\n4 kompakt araç: ft_systems, ft_exec, ft_fs, ft_vault. İzinler ve onay: Ayarlar > MCP."),
+    m_r.Text(TrText(L"FullTerminal exposes 16 MCP tools over stdio & HTTP: SSH Vault & keygen, snippets, Kubernetes YAML/kubeconfig, SSH tunnels, SQL databases, visual panes, and exec/fs. Permissions: Settings > MCP.",
+                    L"FullTerminal, stdio ve HTTP üzerinden 16 MCP aracı sunar: SSH Kasa & anahtar üretimi, snippet'ler, Kubernetes YAML/kubeconfig, SSH tünelleri, SQL veritabanları, paneller ve exec/fs. İzinler: Ayarlar > MCP."),
              D2D1::RectF(aiBox.left + std::floor(18 * s), aiBox.top + std::floor(34 * s),
-                         aiBox.right - std::floor(180 * s), aiBox.bottom - std::floor(8 * s)),
+                         aiBox.right - btnColW - std::floor(24 * s), aiBox.bottom - std::floor(8 * s)),
              theme::TextMuted, 11.5f * s, Renderer::Align::Left, false, false, 1.0f, true);
 
-    const D2D1_RECT_F copyBtn = D2D1::RectF(aiBox.right - std::floor(166 * s),
-                                           aiBox.top + (aiBox.bottom - aiBox.top - std::floor(34 * s)) * 0.5f,
-                                           aiBox.right - std::floor(16 * s),
-                                           aiBox.top + (aiBox.bottom - aiBox.top + std::floor(34 * s)) * 0.5f);
-    if (m_ui.Button(6030, copyBtn, TrText(L"Copy MCP Command", L"MCP Komutunu Kopyala"), true)) {
-        wchar_t exePath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        ClipboardSetText(m_hwnd, L"\"" + std::wstring(exePath) + L"\" --mcp");
+    const float bxLeft = aiBox.right - btnColW - std::floor(14 * s);
+    const float bxRight = aiBox.right - std::floor(14 * s);
+    const D2D1_RECT_F copyPromptBtn = D2D1::RectF(bxLeft, aiBox.top + std::floor(13 * s),
+                                                  bxRight, aiBox.top + std::floor(46 * s));
+    const D2D1_RECT_F copyBtn = D2D1::RectF(bxLeft, aiBox.top + std::floor(52 * s),
+                                            bxRight, aiBox.top + std::floor(84 * s));
+
+    wchar_t hubExePath[32768]{};
+    GetModuleFileNameW(nullptr, hubExePath, static_cast<DWORD>(std::size(hubExePath)));
+    if (m_ui.Button(6031, copyPromptBtn, hubPromptUi.hubCopyButton, true)) {
+        if (ClipboardSetText(m_hwnd, BuildAiConnectPrompt(m_cfg, hubExePath, I18n::CurrentLang(), true))) {
+            Toast(hubPromptUi.copiedToast);
+        }
+    }
+    if (m_ui.Button(6030, copyBtn, TrText(L"Copy MCP Command", L"MCP Komutunu Kopyala"), false)) {
+        ClipboardSetText(m_hwnd, L"\"" + std::wstring(hubExePath) + L"\" --mcp");
         Toast(TrText(L"MCP command copied to clipboard!", L"MCP komutu panoya kopyalandı!"));
     }
 
-    cy += std::floor(106 * s);
+    cy += std::floor(118 * s);
 
     const float used = (cy + m_mainScroll) - gridTop;
     const float viewH = a.bottom - gridTop;
@@ -3219,8 +3230,8 @@ void MainWindow::DrawSettingsScreen(const D2D1_RECT_F& a) {
                  D2D1::RectF(x0, y, x1, y + std::floor(24 * s)), theme::TextHi, 14.0f * s,
                  Renderer::Align::Left, true);
         y += std::floor(28 * s);
-        note(TrText(L"FullTerminal.exe --mcp runs as an MCP server via stdio (ft_systems, ft_exec, ft_fs, ft_vault). Permissions below are re-read and applied on EVERY tool call; the server executes no tools unless enabled.",
-                    L"FullTerminal.exe --mcp, stdio uzerinden bir MCP sunucusu olarak calisir (ft_systems, ft_exec, ft_fs, ft_vault). Asagidaki izinler HER arac cagrisinda yeniden okunur ve uygulanir; etkinlestirilmedikce sunucu hicbir araci calistirmaz."));
+        note(TrText(L"FullTerminal.exe --mcp (and HTTP) exposes 16 MCP tools for systems, SSH Vault & keygen, snippets, Kubernetes YAML/kubeconfig, SSH tunnels, SQL databases, visual panes, and exec/fs. Permissions below are re-read on EVERY tool call.",
+                    L"FullTerminal.exe --mcp (ve HTTP), sistemler, SSH Kasa & anahtar üretimi, snippet'ler, Kubernetes YAML/kubeconfig, SSH tünelleri, SQL veritabanları, görsel paneller ve exec/fs için 16 MCP aracı sunar. İzinler HER araç çağrısında yeniden okunur."));
 
         if (m_ui.Check(8400, D2D1::RectF(x0, y, x1, y + rowH), m_cfg.mcpEnabled, TrText(L"Enable MCP server", L"MCP sunucusunu etkinleştir"))) {
             m_cfg.Save(m_dataDir);   // calisan sunucu ayari bir sonraki cagrida diskten okur
@@ -3292,16 +3303,18 @@ void MainWindow::DrawSettingsScreen(const D2D1_RECT_F& a) {
             auto headers = json::Value::Object(); headers["Authorization"] = "Bearer " + WideToUtf8(m_cfg.mcpToken);
             server["headers"] = headers;
             config["mcpServers"]["fullterminal"] = server;
-            ClipboardSetText(m_hwnd, Utf8ToWide(config.dump()));
+            if (ClipboardSetText(m_hwnd, Utf8ToWide(config.dump()))) {
+                Toast(Tr(Msg::ToastCopied));
+            }
         }
         y += 40 * s;
 
         // Claude Code yapilandirmasi
         m_ui.Caption(D2D1::RectF(x0, y, x1, y + std::floor(18 * s)), TrText(L"CONFIGURATION FOR CLAUDE CODE", L"CLAUDE CODE İÇİN YAPILANDIRMA"));
         y += std::floor(24 * s);
+        wchar_t exe[32768]{};
+        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
         {
-            wchar_t exe[MAX_PATH]{};
-            GetModuleFileNameW(nullptr, exe, MAX_PATH);
             std::wstring esc(exe);
             for (size_t i = 0; i < esc.size(); ++i) {
                 if (esc[i] == L'\\') { esc.insert(i, 1, L'\\'); ++i; }
@@ -3321,7 +3334,38 @@ void MainWindow::DrawSettingsScreen(const D2D1_RECT_F& a) {
                             TrText(L"Copy to clipboard", L"Panoya kopyala"))) {
                 if (ClipboardSetText(m_hwnd, snippet)) Toast(TrText(L"Configuration copied", L"Yapılandırma kopyalandı"));
             }
-            y += std::floor(40 * s);
+            y += std::floor(44 * s);
+        }
+
+        // Secili UI dilinde hazir AI baglanti promptu (16 dil)
+        {
+            const LangId curLang = I18n::CurrentLang();
+            const McpPromptUiStrings uiStr = GetMcpPromptUiStrings(curLang);
+            const std::wstring cap = std::wstring(uiStr.sectionCaption) + L"  (" + LangNativeName(curLang) + L")";
+            m_ui.Caption(D2D1::RectF(x0, y, x1, y + std::floor(18 * s)), cap.c_str());
+            y += std::floor(22 * s);
+            note(uiStr.description);
+
+            const std::wstring preview = BuildAiConnectPrompt(m_cfg, exe, curLang, false);
+            const D2D1_RECT_F pBox = D2D1::RectF(x0, y, x1, y + std::floor(152 * s));
+            m_r.FillRound(pBox, std::floor(6 * s), theme::Sunken);
+            m_r.Stroke(pBox, theme::Border, std::max(1.0f, std::floor(1 * s)));
+            m_r.PushClip(pBox);
+            m_r.Text(preview, D2D1::RectF(pBox.left + std::floor(12 * s), pBox.top + std::floor(8 * s),
+                                          pBox.right - std::floor(12 * s), pBox.bottom - std::floor(8 * s)),
+                     theme::Text, 10.5f * s, Renderer::Align::Left, false, false, 1.0f, true);
+            m_r.PopClip();
+            y += std::floor(160 * s);
+
+            const float btnW = std::max(std::floor(220 * s),
+                                        std::min(x1 - x0, m_r.MeasureText(uiStr.copyButton, 12.5f * s, true) + std::floor(28 * s)));
+            if (m_ui.Button(8452, D2D1::RectF(x0, y, x0 + btnW, y + std::floor(34 * s)), uiStr.copyButton, true)) {
+                const std::wstring fullPrompt = BuildAiConnectPrompt(m_cfg, exe, curLang, true);
+                if (ClipboardSetText(m_hwnd, fullPrompt)) {
+                    Toast(uiStr.copiedToast);
+                }
+            }
+            y += std::floor(44 * s);
         }
         break;
     }

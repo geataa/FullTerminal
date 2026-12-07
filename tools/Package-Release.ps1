@@ -1,5 +1,5 @@
 param(
-    [string]$Source = (Join-Path $PSScriptRoot '..\bin\FullTerminal.exe'),
+    [string]$Source = (Join-Path $PSScriptRoot '..\FullTerminal.exe'),
     [switch]$Publishing
 )
 $ErrorActionPreference = 'Stop'

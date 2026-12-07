@@ -8,6 +8,9 @@
 #endif
 #include "mcp/McpBridge.h"
 #include "mcp/Json.h"
+#include "database/Database.h"
+#include <algorithm>
+#include <cctype>
 #include <sstream>
 
 namespace ft {
@@ -77,10 +80,38 @@ void MainWindow::HandleMcpRequest(const json::Value& req, json::Value& resp) {
     }
 
     const std::string action = req["action"].as_string();
+    const std::string subAction = req["sub_action"].as_string();
     Settings permissions; permissions.Load(m_dataDir);
-    const bool writes = action == "split" || action == "prompt" || action == "swarm" ||
-        (action == "record" && req["sub_action"].as_string() != "status");
-    if (!permissions.mcpEnabled || (writes && (permissions.mcpReadOnly || !permissions.mcpAllowRun))) {
+    bool writes = false;
+    bool needsExec = false;
+    if (action == "split" || action == "prompt" || action == "swarm" || action == "k8s_push") {
+        writes = true;
+        needsExec = true;
+    } else if (action == "record") {
+        writes = (subAction != "status");
+        needsExec = writes;
+    } else if (action == "sync") {
+        writes = true;
+    } else if (action == "tunnel") {
+        if (subAction == "start") {
+            writes = true;
+            needsExec = true;
+        } else if (subAction == "stop") {
+            writes = true;
+        }
+    } else if (action == "workspace") {
+        if (subAction == "navigate") {
+            writes = true;
+        } else if (subAction == "open_tab") {
+            writes = true;
+            std::string k = req["kind"].as_string("shell");
+            for (auto& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (k != "sftp" && k != "database") {
+                needsExec = true;
+            }
+        }
+    }
+    if (!permissions.mcpEnabled || (writes && permissions.mcpReadOnly) || (needsExec && !permissions.mcpAllowRun)) {
         resp["success"] = false; resp["error"] = "MCP operation is disabled by settings."; return;
     }
     if (action == "list") {
@@ -93,13 +124,21 @@ void MainWindow::HandleMcpRequest(const json::Value& req, json::Value& resp) {
         HandleMcpRead(req, resp);
     } else if (action == "focus") {
         HandleMcpFocus(req, resp);
+    } else if (action == "sync") {
+        HandleMcpSync(req, resp);
+    } else if (action == "tunnel") {
+        HandleMcpTunnel(req, resp);
+    } else if (action == "workspace") {
+        HandleMcpWorkspace(req, resp);
+    } else if (action == "k8s_push") {
+        HandleMcpK8sPush(req, resp);
     } else if (action == "swarm") {
         HandleMcpSwarm(req, resp);
     } else if (action == "record") {
         HandleMcpRecord(req, resp);
     } else {
         resp["success"] = false;
-        resp["error"] = "Unknown MCP action: '" + action + "'. Valid actions: list, split, prompt, read, focus, swarm, record.";
+        resp["error"] = "Unknown MCP action: '" + action + "'. Valid actions: list, split, prompt, read, focus, sync, tunnel, workspace, k8s_push, swarm, record.";
     }
 }
 
@@ -457,6 +496,343 @@ void MainWindow::HandleMcpFocus(const json::Value& req, json::Value& resp) {
     resp["success"] = true;
     resp["tab_id"] = static_cast<int64_t>(m_active);
     resp["pane_id"] = static_cast<int64_t>(m_tabLayouts.empty() ? 0 : m_tabLayouts[m_active]->GetFocusedPaneId());
+}
+
+void MainWindow::HandleMcpSync(const json::Value& req, json::Value& resp) {
+    const std::string scope = req["scope"].as_string("all");
+    if (scope != "all" && scope != "vault" && scope != "snippets" &&
+        scope != "k8s" && scope != "tunnels" && scope != "databases") {
+        resp["success"] = false;
+        resp["error"] = "Unknown sync scope: '" + scope + "'.";
+        return;
+    }
+
+    if (scope == "vault" || scope == "all") {
+        Host editedSnapshot;
+        bool preserveEdited = false;
+        if (m_hostDirty && !m_selHost.empty()) {
+            if (const Host* cur = m_inv.FindHost(m_selHost)) {
+                editedSnapshot = *cur;
+                preserveEdited = true;
+            }
+        }
+        m_inv.Load(m_dataDir);
+        if (preserveEdited) {
+            if (Host* reloaded = m_inv.FindHost(m_selHost)) {
+                *reloaded = std::move(editedSnapshot);
+            }
+        }
+        m_knownHosts.Load();
+        RefreshHubNodes(false);
+    }
+    if (scope == "snippets" || scope == "all") {
+        m_snippets.Load(m_dataDir);
+    }
+    if (scope == "k8s" || scope == "all") {
+        K8sManager::Instance().Rescan(m_dataDir);
+        RefreshHubNodes(false);
+    }
+    if (scope == "tunnels" || scope == "all") {
+        m_tunnels.ReloadPreservingRunning(m_dataDir);
+    }
+    if (scope == "databases" || scope == "all") {
+        m_dbLoaded = true;
+        m_dbError.clear();
+        db::LoadProfiles(m_dataDir, m_dbProfiles, m_dbError);
+    }
+
+    const std::string toastMsg = req["toast"].as_string();
+    if (!toastMsg.empty()) {
+        Toast(Utf8ToWide(toastMsg));
+    }
+    m_dirty = true;
+    resp["success"] = true;
+    resp["scope"] = scope;
+}
+
+void MainWindow::HandleMcpTunnel(const json::Value& req, json::Value& resp) {
+    const std::string subAction = req["sub_action"].as_string("status");
+    if (subAction == "status") {
+        m_tunnels.CheckStatus();
+        json::Value rulesArr = json::Value::Array();
+        for (const auto& r : m_tunnels.Rules()) {
+            json::Value item = json::Value::Object();
+            item["id"] = WideToUtf8(r.id);
+            item["name"] = WideToUtf8(r.name);
+            item["running"] = r.running;
+            item["pid"] = static_cast<int64_t>(r.pid);
+            item["last_error"] = WideToUtf8(r.lastError);
+            rulesArr.push_back(item);
+        }
+        resp["success"] = true;
+        resp["rules"] = rulesArr;
+        return;
+    }
+
+    const std::string id = req["id"].as_string();
+    if (id.empty()) {
+        resp["success"] = false;
+        resp["error"] = "Tunnel 'id' is required.";
+        return;
+    }
+    const std::wstring wid = Utf8ToWide(id);
+
+    if (subAction == "start") {
+        m_tunnels.ReloadPreservingRunning(m_dataDir);
+        const TunnelRule* found = nullptr;
+        for (const auto& r : m_tunnels.Rules()) {
+            if (r.id == wid) { found = &r; break; }
+        }
+        if (!found) {
+            resp["success"] = false;
+            resp["error"] = "Tunnel not found: " + id;
+            return;
+        }
+        std::wstring err;
+        if (!m_tunnels.StartTunnel(wid, &err)) {
+            resp["success"] = false;
+            resp["error"] = err.empty() ? "Failed to start tunnel." : WideToUtf8(err);
+            return;
+        }
+        int64_t pid = 0;
+        std::wstring tname;
+        for (const auto& r : m_tunnels.Rules()) {
+            if (r.id == wid) { pid = static_cast<int64_t>(r.pid); tname = r.name; break; }
+        }
+        Toast(TrText(L"Tunnel started: ", L"Tünel başlatıldı: ") + tname);
+        m_dirty = true;
+        resp["success"] = true;
+        resp["id"] = id;
+        resp["running"] = true;
+        resp["pid"] = pid;
+        return;
+    }
+
+    if (subAction == "stop") {
+        const bool ok = m_tunnels.StopTunnel(wid);
+        if (!ok) {
+            resp["success"] = false;
+            resp["error"] = "Tunnel not found: " + id;
+            return;
+        }
+        Toast(TrText(L"Tunnel stopped", L"Tünel durduruldu"));
+        m_dirty = true;
+        resp["success"] = true;
+        resp["id"] = id;
+        resp["running"] = false;
+        return;
+    }
+
+    resp["success"] = false;
+    resp["error"] = "Unknown tunnel sub_action '" + subAction + "'. Valid: status, start, stop.";
+}
+
+void MainWindow::HandleMcpK8sPush(const json::Value& req, json::Value& resp) {
+    K8sManager::Instance().Rescan(m_dataDir);
+    const bool onlyActive = req["only_active_tab"].as_bool(false);
+    const bool onlyIdle = req["only_idle_prompt"].as_bool(false);
+    const std::wstring explicitPath = Utf8ToWide(req["kubeconfig_path"].as_string());
+    const size_t updated = ExportKubeconfigToTerminals(onlyActive, onlyIdle, explicitPath);
+    resp["success"] = true;
+    resp["updated_terminals"] = static_cast<int64_t>(updated);
+    resp["context"] = WideToUtf8(K8sManager::Instance().KubeContextSummary());
+}
+
+void MainWindow::HandleMcpWorkspace(const json::Value& req, json::Value& resp) {
+    const std::string subAction = req["sub_action"].as_string();
+    auto lowerStr = [](std::string s) {
+        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+
+    if (subAction == "focus") {
+        HandleMcpFocus(req, resp);
+        return;
+    }
+
+    if (subAction == "navigate") {
+        const std::string v = lowerStr(req["view"].as_string());
+        View targetView = View::Terminal;
+        if (v == "terminal") targetView = View::Terminal;
+        else if (v == "hosts" || v == "hub") targetView = View::Hosts;
+        else if (v == "sftp") targetView = View::Sftp;
+        else if (v == "identities" || v == "keychain") targetView = View::Keychain;
+        else if (v == "tunnels" || v == "port_forward") targetView = View::PortForward;
+        else if (v == "snippets") targetView = View::Snippets;
+        else if (v == "known_hosts") targetView = View::KnownHosts;
+        else if (v == "logs") targetView = View::Logs;
+        else if (v == "settings") targetView = View::Settings;
+        else if (v == "databases" || v == "db") targetView = View::Databases;
+        else {
+            resp["success"] = false;
+            resp["error"] = "Unknown view '" + v + "'. Valid: terminal, hosts, sftp, identities, tunnels, snippets, known_hosts, logs, settings, databases.";
+            return;
+        }
+
+        SetView(targetView);
+        const std::string toastMsg = req["toast"].as_string();
+        if (!toastMsg.empty()) Toast(Utf8ToWide(toastMsg));
+        m_dirty = true;
+        resp["success"] = true;
+        resp["view"] = v;
+        return;
+    }
+
+    if (subAction == "open_tab") {
+        if (!m_r.Ready()) {
+            resp["success"] = false;
+            resp["error"] = "Renderer is not ready.";
+            return;
+        }
+        const std::string kind = lowerStr(req["kind"].as_string("shell"));
+
+        auto findHostBySpec = [&](const std::string& spec) -> const Host* {
+            if (spec.empty()) return nullptr;
+            const std::wstring wspec = Utf8ToWide(spec);
+            if (const Host* h = m_inv.FindHost(wspec)) return h;
+            for (const auto& h : m_inv.hosts()) {
+                if (_wcsicmp(h.Display().c_str(), wspec.c_str()) == 0 ||
+                    _wcsicmp(h.address.c_str(), wspec.c_str()) == 0 ||
+                    _wcsicmp(h.Target().c_str(), wspec.c_str()) == 0) {
+                    return &h;
+                }
+            }
+            return nullptr;
+        };
+
+        if (kind == "ssh") {
+            if (!m_hostDirty) m_inv.Load(m_dataDir);
+            const std::string hostSpec = req["host"].as_string();
+            const Host* host = findHostBySpec(hostSpec);
+            if (!host) {
+                resp["success"] = false;
+                resp["error"] = "SSH host not found in vault: " + hostSpec;
+                return;
+            }
+            if (!ConnectHost(*host)) {
+                resp["success"] = false;
+                resp["error"] = m_error.empty() ? "Failed to open SSH tab." : WideToUtf8(m_error);
+                return;
+            }
+            resp["success"] = true;
+            resp["kind"] = "ssh";
+            resp["tab_id"] = static_cast<int64_t>(m_active);
+            resp["title"] = Active() ? WideToUtf8(Active()->Title()) : WideToUtf8(host->Display());
+            return;
+        }
+
+        if (kind == "sftp") {
+            if (!m_hostDirty) m_inv.Load(m_dataDir);
+            const std::string hostSpec = req["host"].as_string();
+            const Host* host = nullptr;
+            if (!hostSpec.empty()) {
+                host = findHostBySpec(hostSpec);
+                if (!host) {
+                    resp["success"] = false;
+                    resp["error"] = "SFTP host not found in vault: " + hostSpec;
+                    return;
+                }
+            }
+            NewSftpTab(host);
+            resp["success"] = true;
+            resp["kind"] = "sftp";
+            resp["tab_id"] = static_cast<int64_t>(m_active);
+            resp["title"] = Active() ? WideToUtf8(Active()->Title()) : "SFTP";
+            return;
+        }
+
+        if (kind == "k8s") {
+            K8sManager::Instance().Rescan(m_dataDir);
+            if (!NewK8sTab()) {
+                resp["success"] = false;
+                resp["error"] = m_error.empty() ? "Failed to open Kubernetes tab." : WideToUtf8(m_error);
+                return;
+            }
+            resp["success"] = true;
+            resp["kind"] = "k8s";
+            resp["tab_id"] = static_cast<int64_t>(m_active);
+            resp["title"] = Active() ? WideToUtf8(Active()->Title()) : "Kubernetes";
+            return;
+        }
+
+        if (kind == "database") {
+            m_dbLoaded = true;
+            m_dbError.clear();
+            db::LoadProfiles(m_dataDir, m_dbProfiles, m_dbError);
+            const std::string profSpec = req["profile"].as_string();
+            const std::wstring wspec = Utf8ToWide(profSpec);
+            const db::Profile* found = nullptr;
+            for (const auto& p : m_dbProfiles) {
+                if (!wspec.empty() && (_wcsicmp(p.id.c_str(), wspec.c_str()) == 0 ||
+                                       _wcsicmp(p.name.c_str(), wspec.c_str()) == 0)) {
+                    found = &p;
+                    break;
+                }
+            }
+            if (!found) {
+                resp["success"] = false;
+                resp["error"] = "Database profile not found: " + profSpec;
+                return;
+            }
+            NewDatabaseTab(*found);
+            resp["success"] = true;
+            resp["kind"] = "database";
+            resp["tab_id"] = static_cast<int64_t>(m_active);
+            resp["title"] = WideToUtf8(found->name);
+            return;
+        }
+
+        if (kind == "shell") {
+            const std::string sysSpec = req["system"].as_string();
+            const std::wstring wsys = Utf8ToWide(sysSpec);
+            size_t profIdx = DefaultProfileIndex();
+            bool opened = false;
+            if (!sysSpec.empty()) {
+                const std::string lowSys = lowerStr(sysSpec);
+                if (lowSys.rfind("wsl:", 0) == 0 || lowSys.rfind("wsl/", 0) == 0) {
+                    ConnectionNode node;
+                    node.type = NodeType::Wsl;
+                    node.id = "wsl:" + sysSpec.substr(4);
+                    node.name = sysSpec.substr(4);
+                    opened = LaunchNode(node);
+                } else {
+                    for (size_t i = 0; i < m_profiles.size(); ++i) {
+                        if (_wcsicmp(m_profiles[i].id.c_str(), wsys.c_str()) == 0 ||
+                            _wcsicmp(m_profiles[i].name.c_str(), wsys.c_str()) == 0) {
+                            profIdx = i;
+                            break;
+                        }
+                    }
+                    opened = NewTab(profIdx);
+                }
+            } else {
+                opened = NewTab(profIdx);
+            }
+            if (!opened) {
+                resp["success"] = false;
+                resp["error"] = m_error.empty() ? "Failed to open shell tab." : WideToUtf8(m_error);
+                return;
+            }
+            const std::string initCmd = req["command"].as_string();
+            if (!initCmd.empty() && Active() && !Active()->IsDatabase()) {
+                std::string cmd = initCmd;
+                if (cmd.back() != '\n') cmd += "\n";
+                Active()->Write(cmd);
+            }
+            resp["success"] = true;
+            resp["kind"] = "shell";
+            resp["tab_id"] = static_cast<int64_t>(m_active);
+            resp["title"] = Active() ? WideToUtf8(Active()->Title()) : "Shell";
+            return;
+        }
+
+        resp["success"] = false;
+        resp["error"] = "Unknown tab kind '" + kind + "'. Valid: shell, ssh, sftp, k8s, database.";
+        return;
+    }
+
+    resp["success"] = false;
+    resp["error"] = "Unknown workspace sub_action '" + subAction + "'. Valid: open_tab, focus, navigate.";
 }
 
 void MainWindow::ToggleSessionRecording() {

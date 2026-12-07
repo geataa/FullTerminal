@@ -68,7 +68,15 @@ Ayarlar **her istekte yeniden okunur**: GUI'de bir kutuyu değiştirdiğinizde s
 | ft_fs | Kapalı | `ft_fs` için gerekli; `write` için ayrıca salt okunur mod kapalı olmalı. |
 | Kubernetes hedefleri | Kapalı | `k8s:` hedeflerine `ft_exec`/`ft_fs` ile erişim için gerekli. |
 
-`ft_systems` ve `ft_vault list` sunucu etkinken kullanılabilir; kasadaki parolalar bu araçlarla döndürülmez. Panel bölme, panele girdi gönderme, swarm başlatma ve kayıt başlatma/durdurma da yazma izni ve insan onayı politikasına tabidir. Kayıt durumu salt okunur olarak sorgulanabilir. GUI köprüsü ayrıca güncel etkinlik/salt okunur/çalıştırma izinlerini kontrol eder.
+`ft_systems`, `ft_vault` (salt okunur eylemler), `ft_snippet` (`list`/`get`), `ft_k8s` (`list`/`get_yaml`), `ft_tunnel` (`list`), `ft_db` (`list_profiles`/`test_connection`/`list_tables`/`describe_table`), `ft_pane_list`, `ft_pane_read`, `ft_pane_wait` ve `ft_session_record status` sunucu etkinken kullanılabilir; parola, özel anahtar ve kubeconfig token'ları asla döndürülmez. Tüm yazma işlemleri (host/kimlik/anahtar ekleme, snippet, K8s YAML, tünel, veritabanı profili/SQL, çalışma alanı sekmesi açma, panel bölme, girdi gönderme, swarm, kayıt) salt okunur mod kapalıyken çalışır ve insan onayı açıkken onay penceresi açar.
+
+> **Canlı GUI Senkronizasyonu:** MCP üzerinden yapılan kasa, snippet, Kubernetes, tünel ve veritabanı değişiklikleri çalışma anında çalışan FullTerminal GUI penceresine IPC üzerinden otomatik olarak yansıtılır (çalışmayan GUI için pencere açılmaz).
+
+### 16 Dilde Hazır AI Bağlantı Promptu & MCP `prompts/*`
+
+FullTerminal aktif arayüz dilini (`en`, `tr`, `ru`, `uk`, `de`, `fr`, `es`, `it`, `pt`, `nl`, `pl`, `zh`, `ja`, `ko`, `ar`, `hi`) otomatik okuyarak yapay zeka ajanına yapıştırılmaya hazır tam bir bağlantı ve kullanım promptu üretir:
+- **Arayüzden tek tıkla kopyalama:** **Ayarlar > MCP** veya **Sistemler & Hub** ekranındaki **AI Bağlantı Promptunu Kopyala** düğmesi aktif dilde yapılandırmayı (`stdio` ve açıksa `HTTP`), tüm araç yeteneklerini ve güvenlik durumunu panoya kopyalar (GUI önizlemesinde Bearer token maskelenir).
+- **MCP Protokolü üzerinden:** `initialize` yanıtı seçili dilde `instructions` alanını içerir; ayrıca istemciler `prompts/list` ve `prompts/get` ile `ft_connect_guide`, `ft_setup_server`, `ft_setup_k8s` ve `ft_setup_database` promptlarını çekebilir (isteğe bağlı `language` parametresi desteklenir; hiçbir zaman gizli anahtar/token döndürülmez).
 
 ### Denetim izi biçimi
 
@@ -85,7 +93,7 @@ Alanlar: UTC zaman, araç (ve eylem), sistem, `allowed`/`denied`, çıkış kodu
 
 ## 3. Araç kapsamı ve çıktı bütçesi
 
-İzinler açıkken 11 araç sunulur. Dört altyapı aracına beş panel aracı, swarm ve kayıt kontrolü eklenmiştir. Büyük çıktıların önizlemesi döner, tamamı yerel döküm dosyasına yazılır (bölüm 6). Şema/çıktı token tüketimi istemcinin tokenizer'ına ve isteğe bağlıdır; sabit bir token ya da gecikme garantisi yoktur.
+İzinler açıkken **16 araç** ve **4 MCP prompt şablonu** sunulur. Dört temel altyapı aracına kapsamlı SSH kasa/anahtar yönetimi, snippet/YAML yönetimi, Kubernetes YAML & kubeconfig yöneticisi, SSH port yönlendirme tünelleri, yerel veritabanı & SQL araçları, çalışma alanı sekme/ekran kontrolü, panel araçları, swarm ve kayıt kontrolü eklenmiştir. Büyük çıktıların önizlemesi döner, tamamı yerel döküm dosyasına yazılır (bölüm 6). Şema/çıktı token tüketimi istemcinin tokenizer'ına ve isteğe bağlıdır; sabit bir token ya da gecikme garantisi yoktur.
 
 ---
 
@@ -142,13 +150,49 @@ SFTP kurulu olmayan ortamlarda bile çalışan sanal dosya sistemi köprüsü. *
 - Uzak hedeflerde (WSL, Docker, K8s, SSH) `sh`, `ls`, `tail`, `head`, `stat`, `cat` kullanılır (BusyBox/Alpine ile uyumlu). Yollar tek tırnakla kaçışlanır; `'` içeren adlar da güvenle çalışır. `write` içeriği komut satırına gömülmez, çocuğun stdin'inden akar: boyut sınırı yoktur ve ikili içerik bozulmaz.
 
 ### 4. `ft_vault`
-Bağlantı kasasındaki SSH hostlarını ve kimlikleri listeler, ekler veya siler. Parolalar döndürülmez.
-- **Parametreler:**
-  - `action`: `list`, `add_host`, `remove_host` (ekleme/silme salt okunur modda kapalı ve onay ister).
-  - `label`, `address`, `port`, `username`, `id`.
-- Not: Değişiklik doğrudan `portable_data\hosts.ini` dosyasına yazılır. FullTerminal GUI o sırada açıksa bellekteki listeyi kaydederken bu değişikliğin üzerine yazabilir; kasa değişikliklerini GUI kapalıyken yapmak en güvenlisidir.
+Bağlantı kasasındaki SSH hostlarını, keychain kimliklerini, üretilen SSH anahtarlarını ve `known_hosts` kayıtlarını yönetir. Parola, passphrase ve özel anahtar içeriği **asla döndürülmez** (yalnızca yazılabilir, OS kasasında DPAPI/şifreli saklanır).
+- **Salt okunur eylemler:**
+  - `list` *(opsiyonel `filter`, `group`)*: SSH hostlarını ve keychain kimliklerini özetler.
+  - `get_host` (`id`): Tek bir hostun tüm meta verilerini (etiket, port, auth, grup, etiketler, jump host, notlar) gösterir.
+  - `list_known_hosts` *(opsiyonel `filter`)*: OpenSSH `known_hosts` girdilerini ve SHA256 parmak izlerini listeler.
+- **Yazma eylemleri** *(salt okunur modda kapalı, onay ister, çalışan GUI'yi canlı senkronize eder)*:
+  - `add_host`, `update_host`, `remove_host`: `label`, `address`, `port`, `username`, `auth` (`password`/`key`/`agent`), `password`, `clear_password`, `key_path`, `public_key_path`, `cert_path`, `identity_id`, `group`, `tags`, `jump_host`, `notes`, `production`, `accent`.
+  - `add_identity`, `update_identity`, `remove_identity`: Keychain kimlik yönetimi.
+  - `generate_key`: `portable_data\keys` altında Ed25519 / RSA-4096 / ECDSA-256 SSH anahtar çifti üretir, isteğe bağlı otomatik kimlik ekler ve yalnızca `.pub` genel anahtarı döner.
+  - `remove_known_host`, `import_ssh_config`: `known_hosts` kaydı silme ve `~/.ssh` anahtar/config içe aktarımı.
 
-### 5–11. Görsel terminal ve kayıt araçları
+### 5. `ft_snippet`
+Yeniden kullanılabilir kısayol komutlarını ve Kubernetes YAML şablonlarını yönetir.
+- **Eylemler:**
+  - `list` *(opsiyonel `category`, `search`, `include_builtin`)*, `get` (`id`).
+  - `add`, `update`, `remove` *(yalnızca özel snippet'ler)*, `export_yaml` (`portable_data\k8s` klasörüne YAML aktarır ve `K8sManager`'ı yeniler).
+
+### 6. `ft_k8s`
+`portable_data\k8s` altındaki Kubernetes YAML manifestlerini, kubeconfig dosyalarını ve cluster/context seçimini yönetir.
+- **Eylemler:**
+  - `list`: Yüklü YAML dosyalarını, kubeconfig/context özetlerini ve keşfedilen K8s kaynaklarını listeler.
+  - `get_yaml` (`filename`): Manifest YAML içeriğini Context Budget Guard ile okur (kubeconfig dosyalarının gizli token/anahtarları güvenlik için **maskelenir**).
+  - `add_yaml` (`filename`, `content`, `overwrite`), `import_file` (`file_path`), `remove_yaml` (`filename`).
+  - `set_active_kubeconfig`, `set_active_context`, `export_inventory`, `push_kubeconfig` (açık terminallere `KUBECONFIG` aktarır; `ft_exec` izni gerekir).
+
+### 7. `ft_tunnel`
+SSH port yönlendirme kurallarını (`-L` yerel, `-R` uzak, `-D` dinamik SOCKS5) yönetir.
+- **Eylemler:**
+  - `list`: Kayıtlı tünelleri ve GUI açıksa canlı PID/çalışma durumunu gösterir.
+  - `add` (`name`, `host`, `type`, `local_port`, `remote_host`, `remote_port`, `auto_start`), `remove` (`id`), `start` (`id`, `ft_exec` izni gerekir), `stop` (`id`).
+
+### 8. `ft_db`
+Yerel gömülü veritabanı profillerini (**SQLite**, **PostgreSQL**, **MySQL/MariaDB**, **SQL Server**, **Oracle**, **ODBC**) ve SQL sorgularını yönetir.
+- **Salt okunur eylemler:** `list_profiles`, `test_connection` (`id`), `list_tables` (`id`, `filter`), `describe_table` (`id`, `table`, `schema`, `catalog`). Parolalar döndürülmez.
+- **Yazma / Sorgu eylemleri:** `add_profile`, `update_profile`, `remove_profile`, `query` (`id`, `sql`, `row_limit`; `ft_exec` izni ve onay gerekir, sonuçlar Context Budget Guard ile sınırlandırılır).
+
+### 9. `ft_workspace`
+Çalışan FullTerminal GUI içinde sekme açma ve ekran geçişi sağlar.
+- **Eylemler:**
+  - `open_tab` (`kind`: `shell`, `ssh`, `sftp`, `k8s`, `database`; isteğe bağlı `host`, `profile`, `system`, `command`).
+  - `focus_pane` (`tab_id`, `pane_id`), `navigate` (`view`: `terminal`, `hosts`, `sftp`, `identities`, `tunnels`, `snippets`, `known_hosts`, `logs`, `settings`, `databases`).
+
+### 10–16. Görsel panel, swarm ve kayıt araçları
 
 | Araç | İşlev |
 | --- | --- |
@@ -160,7 +204,7 @@ Bağlantı kasasındaki SSH hostlarını ve kimlikleri listeler, ekler veya sile
 | `ft_swarm_spawn` | Hazır çok panelli çalışma alanı oluşturma |
 | `ft_session_record` | Panel kaydını başlatma/durdurma/durum; `action: start/stop/status` |
 
-Güncel parametreler `tools/list` şemasında bulunur. Bu araçlar aynı exe yolundan çalışan GUI'ye IPC ile bağlanır; gerekirse GUI başlatılır. Köprü yanıtı 4 MiB ile sınırlıdır; yanıt vermeyen GUI için 10 saniyelik mesaj zaman aşımı uygulanır. `ft_terminal` eski uyumluluk yönlendirmesidir; yeni istemciler listelenen panel araçlarını kullanmalıdır.
+Güncel parametreler `tools/list` şemasında bulunur. GUI köprüsü aynı exe yolundan çalışan pencereye IPC ile bağlanır; salt panel/tünel başlatma/workspace araçları gerekirse GUI'yi başlatırken, kasa/snippet/K8s/DB canlı senkronizasyonu yalnızca GUI zaten açıksa günceller. Köprü yanıtı 4 MiB ile sınırlıdır; yanıt vermeyen GUI için 10 saniyelik mesaj zaman aşımı uygulanır. `ft_terminal` eski uyumluluk yönlendirmesidir.
 
 ---
 

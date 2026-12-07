@@ -51,6 +51,7 @@ SRCS := \
     src/transport/daemon/SessionDaemon.cpp \
     src/transport/agentless/AgentlessExecutor.cpp \
     src/mcp/McpBridge.cpp \
+    src/mcp/McpPrompt.cpp \
     src/mcp/McpServer.cpp \
     src/mcp/McpHttpServer.cpp \
     src/vt/Screen.cpp \

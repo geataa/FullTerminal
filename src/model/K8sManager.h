@@ -52,6 +52,10 @@ public:
     // klasoru yeniden tarar.
     // Icinde gecerli kaynak ya da kubeconfig yoksa false doner.
     bool ImportYamlFile(const std::wstring& filePath, std::wstring* err = nullptr);
+    bool ImportYamlContent(const std::wstring& filename, const std::string& rawContent,
+                           bool overwrite = false, std::wstring* savedPath = nullptr,
+                           std::wstring* err = nullptr);
+    bool RemoveYamlFile(const std::wstring& filename, std::wstring* err = nullptr);
     bool RemoveKubeconfig(size_t index);
     // Docker dugumleri icin inv.BuildNodeTree() cagirir (docker.exe calistirir, yavas).
     bool ExportInventory(const Inventory& inv, const std::wstring& outputPath, std::wstring* err = nullptr);

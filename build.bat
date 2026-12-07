@@ -10,8 +10,6 @@ cmake -S . -B build\release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=
 if errorlevel 1 exit /b 1
 cmake --build build\release --parallel 4
 if errorlevel 1 exit /b 1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\Publish-Binary.ps1 -Source "%~dp0build\release\FullTerminal.exe" -Destination "%~dp0bin\FullTerminal.exe"
-if errorlevel 1 exit /b 1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\Publish-Binary.ps1 -Source "%~dp0build\release\FullTerminal.exe" -Destination "%~dp0FullTerminal.exe"
 if errorlevel 1 exit /b 1
 echo Build ready: FullTerminal.exe

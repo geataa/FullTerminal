@@ -28,11 +28,21 @@ if ([IO.Path]::GetFileName($destinationPath) -ne 'FullTerminal.exe') {
 }
 if ($sourcePath -eq $destinationPath) { throw 'Source and destination must differ.' }
 $expectedHash = Get-BinaryHash $sourcePath
-# A clean checkout has no ignored bin directory yet.
-New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($destinationPath)) -Force | Out-Null
+function Remove-OldBinaryBackups([string]$Root, [string]$KeepDir = '') {
+    $backupsRoot = Join-Path $Root 'build\binary-backups'
+    if (Test-Path -LiteralPath $backupsRoot) {
+        Get-ChildItem -LiteralPath $backupsRoot -Force -ErrorAction SilentlyContinue | Where-Object {
+            -not $KeepDir -or ($_.FullName -ne $KeepDir)
+        } | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+$backupDirectory = $null
 $backupPath = $null
 if (Test-Path -LiteralPath $destinationPath) {
     if ((Get-BinaryHash $destinationPath) -eq $expectedHash) {
+        Remove-OldBinaryBackups $projectRoot
         Write-Host "Already current: $destinationPath"
         exit 0
     }
@@ -53,5 +63,7 @@ try {
     if ($backupPath) { Move-Item -LiteralPath $backupPath -Destination $destinationPath }
     throw
 }
+$keepDir = if ($backupDirectory) { $backupDirectory } else { '' }
+Remove-OldBinaryBackups $projectRoot $keepDir
 Write-Host "Published: $destinationPath"
 if ($backupPath) { Write-Host 'An already-running application keeps its old code until it is restarted.' }

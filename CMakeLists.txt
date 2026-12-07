@@ -92,6 +92,8 @@ set(SOURCES
     src/mcp/Json.h
     src/mcp/McpBridge.h
     src/mcp/McpBridge.cpp
+    src/mcp/McpPrompt.h
+    src/mcp/McpPrompt.cpp
     src/mcp/McpServer.h
     src/mcp/McpServer.cpp
     src/mcp/McpHttpServer.cpp

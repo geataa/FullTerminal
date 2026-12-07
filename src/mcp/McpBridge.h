@@ -26,8 +26,11 @@ public:
     // GUI calismiyorsa otomatik baslatmayi dener ve pencerenin hazir olmasini bekler
     static bool EnsureGuiRunning(int timeoutMs = 3000);
 
-    // GUI penceresine senkron JSON istegi gonderir ve JSON yanitini alir
+    // GUI penceresine senkron JSON istegi gonderir ve JSON yanitini alir (kapaliysa baslatir)
     static bool CallGui(const json::Value& req, json::Value& resp, std::string& err);
+
+    // Yalnizca GUI zaten calisiyorsa senkron JSON istegi gonderir (asla yeni pencere acmaz)
+    static bool CallGuiIfRunning(const json::Value& req, json::Value& resp, std::string& err);
 };
 
 } // namespace ft

@@ -28,7 +28,8 @@ public:
 
     bool AddSnippet(const std::wstring& title, const std::wstring& command,
                     const std::wstring& category, const std::wstring& description,
-                    bool isYaml = false, const std::wstring& yamlContent = L"");
+                    bool isYaml = false, const std::wstring& yamlContent = L"",
+                    std::wstring* outId = nullptr);
     bool UpdateSnippet(const std::wstring& id, const std::wstring& title, const std::wstring& command,
                        const std::wstring& category, const std::wstring& description,
                        bool isYaml = false, const std::wstring& yamlContent = L"");
