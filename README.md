@@ -14,7 +14,7 @@
   <img alt="Renderer" src="https://img.shields.io/badge/Renderer-Direct2D%20%7C%20OpenGL-45B5AC?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Debian%20%7C%20Ubuntu-0078D6?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green?style=flat-square">
-  <a href="https://github.com/geataa/FullTerminal/releases"><img alt="Release" src="https://img.shields.io/badge/Release-v1.3.0-blue?style=flat-square"></a>
+  <a href="https://github.com/geataa/FullTerminal/releases"><img alt="Release" src="https://img.shields.io/badge/Release-v1.4.0-blue?style=flat-square"></a>
   <img alt="Built with Claude, Antigravity and Codex" src="https://img.shields.io/badge/Built%20with-Claude%20%7C%20Antigravity%20%7C%20Codex-8A2BE2?style=flat-square">
 </p>
 
@@ -45,7 +45,7 @@ All heavy client engines (**OpenSSL 3.6.5**, **PostgreSQL `libpq` 18.7**, **Mari
 | Distribution / Platform | Artifact | Notes |
 | :--- | :--- | :--- |
 | **Windows 10 (1809+) / 11** | `FullTerminal.exe` / Portable `.zip` | Single portable executable, static CRT, no runtime dependencies. |
-| **Debian 12+ / Ubuntu 22.04+** | `fullterminal_*_amd64.deb` | `sudo apt install ./fullterminal_1.3.0_amd64.deb` (config in `~/.config/fullterminal/`). |
+| **Debian 12+ / Ubuntu 22.04+** | `fullterminal_*_amd64.deb` | `sudo apt install ./fullterminal_1.4.0_amd64.deb` (config in `~/.config/fullterminal/`). |
 | **Any Linux x64 Desktop** | `FullTerminal-*-x86_64.AppImage` | `chmod +x` and run; create adjacent `portable_data/` for portable mode. |
 | **Portable Linux Folder** | `FullTerminal-*-linux-x64-portable.tar.gz` | Extract and run `./FullTerminal` with local `portable_data/`. |
 
@@ -139,23 +139,57 @@ make release
 
 ---
 
-## 🎮 Also From geataa on Steam
+## 🎮 Also From SkySoft / geataa
 
 > By day, I work full-time as a software engineer. Evenings and weekends are dedicated to my passion for indie game development. In the spare moments left over from crafting games, I build tailored, ultra-lightweight native tools like FullTerminal through modern **vibe coding** with AI.
+>
+> When I'm not writing native tools, check out the game worlds I'm bringing to life on **Steam**, **iOS**, and **Android**:
+
+### 🖥️ PC Games on Steam
 
 <div align="center">
 
-### 🧗 [BouncyClimb](https://store.steampowered.com/app/4787630/)
+#### 🧗 [BouncyClimb](https://store.steampowered.com/app/4787630/)
 *A high-octane, physics-defying multiplayer climbing and platforming adventure! Race against your friends, scale hazardous heights, and master the bounce.*
 
 [![Play BouncyClimb on Steam](https://img.shields.io/badge/Steam-BouncyClimb-1b2838?style=for-the-badge&logo=steam&logoColor=white)](https://store.steampowered.com/app/4787630/)
 
 ---
 
-### 🍸 [Neon Angora](https://store.steampowered.com/app/4447940/)
+#### 🍸 [Neon Angora](https://store.steampowered.com/app/4447940/)
 *A groundbreaking social simulation and nightclub roleplaying experience powered by Local LLM AI. No canned dialogue trees—speak your mind, influence dynamic NPCs, uncover secrets, and experience a living story that reacts to who you choose to be.*
 
 [![Play Neon Angora on Steam](https://img.shields.io/badge/Steam-Neon%20Angora-1b2838?style=for-the-badge&logo=steam&logoColor=white)](https://store.steampowered.com/app/4447940/)
+
+</div>
+
+---
+
+### 📱 Mobile Games (Free on iOS & Android Closed Beta)
+
+Both mobile titles are **free to play on iPhone (App Store)** and currently in **Android Closed Testing** on Google Play. If you have an Android device, joining with your Google Play Gmail account and staying opted in for **14 days** helps tremendously toward the public Play Store launch!
+
+<div align="center">
+
+#### 🌿 [Hedge & Haven](https://apps.apple.com/app/id6831953060)
+*A cozy yet clever 3D tactical puzzle game! Strategically place limited fences across terraced 3D gardens to protect your sleeping friend from nocturnal creatures and carve out the largest possible safe haven.*
+
+[![Download Hedge & Haven on the App Store](https://img.shields.io/badge/App_Store-Free_on_iOS-0D96F6?style=for-the-badge&logo=apple&logoColor=white)](https://apps.apple.com/app/id6831953060)
+
+**🤖 Android Closed Beta (2 quick steps):**
+1. [Join the Testers Google Group](https://groups.google.com/g/hedgehaven-testers/about)
+2. [Opt in & Download on Google Play](https://play.google.com/apps/testing/com.ilterurgup.hedgeandhaven)
+
+---
+
+#### 🧟 [FingerRace: Zombie Road](https://apps.apple.com/app/id6834077431)
+*A fast-paced, zombie-packed old-school arcade racing game! Dodge hazards, smash through hordes of the undead, and chase high scores in pure retro arcade style.*
+
+[![Download FingerRace: Zombie Road on the App Store](https://img.shields.io/badge/App_Store-Free_on_iOS-0D96F6?style=for-the-badge&logo=apple&logoColor=white)](https://apps.apple.com/app/id6834077431)
+
+**🤖 Android Closed Beta (2 quick steps):**
+1. [Join the Testers Google Group](https://groups.google.com/g/fingerrace-testers/about)
+2. [Opt in & Download on Google Play](https://play.google.com/apps/testing/com.ilterurgup.fingerrace)
 
 </div>
 
@@ -166,5 +200,5 @@ make release
 FullTerminal is distributed under the **[MIT License](LICENSE)**. You are completely free to use, modify, distribute, and integrate it into private or commercial environments.
 
 <p align="center">
-  Crafted with passion, C++20, and Vibe Coding by <b>geataa</b>.
+  Crafted with passion, C++20, and Vibe Coding by <b>SkySoft / geataa</b>.
 </p>
