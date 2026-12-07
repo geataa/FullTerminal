@@ -260,6 +260,10 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT && m_tabDragging) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
         // Guake: alt kenar yukseklik tutamagi
         if (LOWORD(lp) == HTCLIENT && m_quakeState == QuakeState::Visible) {
             POINT pt{}; GetCursorPos(&pt); ScreenToClient(m_hwnd, &pt);
@@ -318,7 +322,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
         // Cekmece veya modal diyaloglar tum istemci alanini kaplar: baslik altinda kalsa bile
         // surukleme/cift tik/pencere dugmesi olmasin, tik modal veya cekmeceye gitsin.
-        if (DrawerUp() || m_renamingTab || m_sftpRenamePrompt || m_sftpNewFolderPrompt || m_sftpNewFilePrompt) return HTCLIENT;
+        if (m_tabDragIndex >= 0 || DrawerUp() || m_renamingTab || m_sftpRenamePrompt || m_sftpNewFolderPrompt || m_sftpNewFilePrompt) return HTCLIENT;
         if (pt.y < m_lay.titleH) {
             if (HitRect(m_lay.btnMin, pt.x, pt.y) || HitRect(m_lay.btnMax, pt.x, pt.y) ||
                 HitRect(m_lay.btnClose, pt.x, pt.y) || HitRect(m_lay.btnQuake, pt.x, pt.y) ||
@@ -432,7 +436,11 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_SETFOCUS:  m_focused = true;  ResetCursorBlink(); return 0;
-    case WM_KILLFOCUS: m_focused = false; m_dirty = true; return 0;
+    case WM_KILLFOCUS:
+        if (m_tabDragIndex >= 0) EndTabDrag(true);
+        m_focused = false;
+        m_dirty = true;
+        return 0;
     case WM_ACTIVATE:
         m_focused = (LOWORD(wp) != WA_INACTIVE);
         if (m_focused) ResetCursorBlink();
@@ -450,6 +458,9 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         break;
 
     case WM_CAPTURECHANGED:
+        if (m_tabDragIndex >= 0 && (HWND)lp != m_hwnd) {
+            EndTabDrag(true);
+        }
         if (m_quakeResizing && (HWND)lp != m_hwnd) {
             m_quakeResizing = false;
             m_cfg.Save(m_dataDir);
@@ -509,6 +520,11 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 m_quakeFull = false;
             }
             m_dirty = true;
+            return 0;
+        }
+        if (m_tabDragIndex >= 0) {
+            m_in.mx = (float)x; m_in.my = (float)y;
+            UpdateTabDrag((float)x);
             return 0;
         }
         m_in.mx = (float)x; m_in.my = (float)y;
@@ -671,7 +687,12 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         const int t = HitTab(x, y);
-        if (t >= 0) { SelectTab((size_t)t); SetView(View::Terminal); return 0; }
+        if (t >= 0) {
+            SelectTab((size_t)t);
+            SetView(View::Terminal);
+            BeginTabDrag((size_t)t, (float)x);
+            return 0;
+        }
 
         if (m_view == View::Terminal) {
             if (auto* tab = Active(); tab && (tab->IsSftp() || tab->IsDatabase() || tab->ShowSshLoading())) {
@@ -747,6 +768,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (y < (int)m_lay.titleH) {
+            if (m_tabDragIndex >= 0) EndTabDrag(false);
             int hit = HitTab(x, y);
             if (hit >= 0 && (size_t)hit < m_tabs.size()) {
                 StartRenameTab((size_t)hit);
@@ -790,6 +812,12 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             m_dirty = true;
             return 0;
         }
+        if (m_tabDragIndex >= 0) {
+            m_in.mx = (float)GET_X_LPARAM(lp);
+            m_in.my = (float)GET_Y_LPARAM(lp);
+            EndTabDrag(true);
+            return 0;
+        }
         m_in.down = false;
         m_in.clicked = true;
         // Tik, birakildigi yerde degerlendirilir. Araya giren bir WM_MOUSELEAVE
@@ -828,6 +856,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONDOWN: {
         const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
         if (DrawerUp() || m_renamingTab || m_sftpRenamePrompt || m_sftpNewFolderPrompt || m_sftpNewFilePrompt) return 0;   // modal altindaki sekme kapanmasin, yapistirilmasin
+        if (m_tabDragIndex >= 0) { EndTabDrag(false); return 0; }
         const int btn = (msg == WM_MBUTTONDOWN) ? 1 : 2;
         if (m_view == View::Terminal && m_mouseBtn < 0 && MouseReporting((wp & MK_SHIFT) != 0)) {
             int col, row;
@@ -2930,6 +2959,9 @@ bool MainWindow::LaunchNode(const ConnectionNode& node) {
 
 void MainWindow::CloseTab(size_t index) {
     if (index >= m_tabs.size() || !m_tabs[index]) return;
+    if (m_tabDragIndex >= 0) {
+        EndTabDrag(false);
+    }
     if (auto* db = m_tabs[index]->Database()) {
         if (db->busy) { db->closeRequested=true; db->Cancel(); Toast(TrText(L"Cancelling database operation before closing...",L"Kapatmadan önce veritabanı işlemi iptal ediliyor...")); return; }
         db->closeRequested=false;
@@ -4306,6 +4338,10 @@ void MainWindow::OnKeyDown(WPARAM vk, bool alt) {
     // karakter uretmeyen bir tus bayragi acik birakirsa bir sonraki tusun
     // karakteri yutuluyordu ("exit" -> "xit").
     m_swallowChar = false;
+    if (vk == VK_ESCAPE && m_tabDragIndex >= 0) {
+        EndTabDrag(false);
+        return;
+    }
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     const int mods = ModifierCode();

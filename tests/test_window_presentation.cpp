@@ -462,6 +462,104 @@ class WindowPresentationTest {
 #endif
         std::cout << "PASS: split panes preserve custom and primary tab titles; Ctrl+Arrow/Backspace/Delete jump and edit words in bash\n";
     }
+    static void TabDragReorderTest(MainWindow& w) {
+        w.m_tabs.clear(); w.m_tabLayouts.clear(); w.m_labelCache.clear();
+        w.m_tabScroll = 0; w.m_active = 0; w.m_view = MainWindow::View::Terminal;
+        w.m_renamingTab = false;
+        Host host; host.label = L"Node"; host.address = L"fixture.invalid";
+        auto make = [&](const wchar_t* title) {
+            auto t = std::make_shared<TerminalTab>();
+            t->SetSshSession(host);
+            t->SetSshStage(SshStage::Connected);
+            t->SetCustomTitle(title);
+            return t;
+        };
+        auto alpha = make(L"Alpha");
+        auto beta  = make(L"Prod Split");
+        auto gamma = make(L"Gamma");
+        auto delta = make(L"Delta");
+        for (const auto& tab : {alpha, beta, gamma, delta}) {
+            w.m_tabs.push_back(tab);
+            w.m_tabLayouts.push_back(std::make_unique<PaneLayout>(tab));
+        }
+        auto betaSplit = make(L"");
+        w.m_tabLayouts[1]->SplitActive(SplitDirection::Vertical, betaSplit);
+        w.m_tabs[1] = w.m_tabLayouts[1]->GetFocusedTab();
+        w.ComputeLayout();
+        Settle(w);
+
+        assert(w.m_lay.tabs.size() == 4);
+        assert(!w.MoveTab(0, 0) && !w.MoveTab(0, 99) && !w.MoveTab(99, 0));
+
+        auto slotCx = [&](size_t slot) {
+            return (w.m_lay.tabs[slot].left + w.m_lay.tabs[slot].right) * 0.5f;
+        };
+        const float cx0 = slotCx(0), cx1 = slotCx(1), cx2 = slotCx(2), cx3 = slotCx(3);
+        const int cy = (int)((w.m_lay.tabs[0].top + w.m_lay.tabs[0].bottom) * 0.5f);
+
+        w.m_cfg.restoreSessions = true;
+
+        // 1. Sub-threshold move does not trigger drag or reorder.
+        w.WndProc(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((int)cx0, cy));
+        assert(w.m_active == 0 && w.m_tabDragIndex == 0 && !w.m_tabDragging);
+        w.WndProc(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM((int)cx0 + 2, cy));
+        assert(!w.m_tabDragging && w.m_tabs[0] == alpha);
+
+        // 2. Drag Alpha (0) -> Beta (1) -> Gamma (2), render floating pill, then drop.
+        w.WndProc(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM((int)cx1, cy));
+        assert(w.m_tabDragging && w.m_active == 1 && w.m_tabs[1] == alpha);
+        w.WndProc(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM((int)cx2, cy));
+        assert(w.m_tabDragging && w.m_active == 2 && w.m_tabs[2] == alpha);
+        w.Render();
+        w.WndProc(WM_LBUTTONUP, 0, MAKELPARAM((int)cx2, cy));
+
+        assert(w.m_tabDragIndex == -1 && !w.m_tabDragging);
+        assert(w.m_active == 2 && w.m_tabs[2] == alpha);
+        assert(w.m_tabs[0] == w.m_tabLayouts[0]->GetFocusedTab());
+        assert(w.m_tabLayouts[0]->PaneCount() == 2 && w.TabCustomTitle(0) == L"Prod Split");
+        assert(w.m_tabs[1] == gamma && w.m_tabs[3] == delta);
+
+        // Verify persisted order and activeTab in session.json.
+        {
+            std::ifstream saved(std::filesystem::path(w.m_dataDir) / "session.json");
+            const std::string raw((std::istreambuf_iterator<char>(saved)), {});
+            bool ok = false;
+            auto root = json::Value::parse(raw, &ok);
+            assert(ok);
+            assert(root["activeTab"].as_int() == 2);
+            assert(root["tabs"].size() == 4);
+            assert(root["tabs"][0]["customTitle"].as_string() == "Prod Split");
+            assert(root["tabs"][1]["customTitle"].as_string() == "Gamma");
+            assert(root["tabs"][2]["customTitle"].as_string() == "Alpha");
+            assert(root["tabs"][3]["customTitle"].as_string() == "Delta");
+        }
+
+        // 3. Drag Delta (3) left to slot 0 and commit.
+        w.WndProc(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((int)cx3, cy));
+        w.WndProc(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM((int)cx2, cy));
+        w.WndProc(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM((int)cx0, cy));
+        w.WndProc(WM_LBUTTONUP, 0, MAKELPARAM((int)cx0, cy));
+        assert(w.m_tabs[0] == delta && w.m_active == 0);
+        assert(w.m_tabs[1] == w.m_tabLayouts[1]->GetFocusedTab() && w.TabCustomTitle(1) == L"Prod Split");
+        assert(w.m_tabs[2] == gamma && w.m_tabs[3] == alpha);
+
+        // 4. Mid-drag Esc cancels and restores original order.
+        w.WndProc(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM((int)cx0, cy));
+        w.WndProc(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM((int)cx2, cy));
+        assert(w.m_tabDragging && w.m_tabs[2] == delta);
+        w.OnKeyDown(VK_ESCAPE, false);
+        assert(w.m_tabDragIndex == -1 && !w.m_tabDragging);
+        assert(w.m_tabs[0] == delta && w.m_active == 0);
+        assert(w.m_tabs[2] == gamma && w.m_tabs[3] == alpha);
+
+        // 5. Double-click still opens tab rename modal.
+        w.WndProc(WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM((int)cx0, cy));
+        assert(w.m_renamingTab && w.m_renameTabIdx == 0);
+        w.OnKeyDown(VK_ESCAPE, false);
+        assert(!w.m_renamingTab);
+
+        std::cout << "PASS: drag-and-drop tab reordering, split-pane title preservation, Esc cancel, and session persistence\n";
+    }
     static void SftpMouseNavigation(MainWindow& w) {
         const auto parent = std::filesystem::absolute("ui-sftp-fixture");
         std::filesystem::create_directories(parent / "child");
@@ -815,6 +913,7 @@ public:
         assert(w.SaveScreenshot(L"window-presentation.png"));
         SessionNamesAndColors(w);
         SplitTabPreservesTitle(w);
+        TabDragReorderTest(w);
         DestroyWindow(w.m_hwnd);
         std::cout << "PASS: real window modes, GPU alpha, cursor, word selection/copy dispatch, Unicode/wrap/history\n";
     }

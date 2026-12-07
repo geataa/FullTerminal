@@ -41,18 +41,18 @@ void MainWindow::DrawTabStrip() {
     const float fBadge   = 9.5f * s;
     const float fTitle   = 12.0f * s;
 
-    for (size_t i = 0; i < L.tabs.size(); ++i) {
-        const size_t ti = L.tabFirst + i;
-        if (ti >= m_tabs.size() || !m_tabs[ti]) continue;
+    const bool activeDrag = m_tabDragging && m_tabDragIndex >= 0 &&
+                            (size_t)m_tabDragIndex < m_tabs.size() && !L.tabs.empty();
 
-        const D2D1_RECT_F& r = L.tabs[i];
+    auto drawTabPill = [&](size_t ti, const D2D1_RECT_F& r, const D2D1_RECT_F& cb, bool isDragged) {
+        if (ti >= m_tabs.size() || !m_tabs[ti]) return;
         const float w = r.right - r.left;
-        if (w <= 1.0f) continue;
+        if (w <= 1.0f) return;
 
         const float rad = std::floor((r.bottom - r.top) * 0.5f);  // tam kapsul
         const bool cur   = (ti == m_active);
         const bool live  = cur && (m_view == View::Terminal);
-        const bool hover = ((int)ti == m_hoverTab);
+        const bool hover = !isDragged && ((int)ti == m_hoverTab);
 
         const ShellProfile& p = m_tabs[ti]->profile();
         const uint32_t userAc = theme::Ac();
@@ -60,8 +60,15 @@ void MainWindow::DrawTabStrip() {
         const bool isBlocked = agent.isBlocked();
         const bool isWorking = agent.isWorking();
 
-        // Govde: uygulamanin kendi kapsul formulu (Ayarlar kategori seridiyle ayni).
-        if (isBlocked) {
+        if (isDragged) {
+            // Alttaki kapsulleri kapatmak icin opak yuzey zemini + vurgulu cerceve
+            m_r.FillRound(r, rad, theme::Surface, 0.96f);
+            const uint32_t dragBase = isBlocked ? 0xFF5252u : userAc;
+            m_r.FillRound(r, rad, dragBase, 0.30f);
+            m_r.StrokeRound(r, rad, dragBase, std::max(1.5f, std::floor(1.8f * s)), 1.0f);
+            m_r.Line(r.left + rad * 0.4f, r.bottom - 1.0f, r.right - rad * 0.4f, r.bottom - 1.0f,
+                     dragBase, std::max(1.5f, std::floor(2.0f * s)));
+        } else if (isBlocked) {
             // Ajan onay bekliyor: dikkat ceken kirmizi/turuncu vurus
             m_r.FillRound(r, rad, 0xFF5252, cur ? 0.35f : 0.22f);
             m_r.Ring((r.left + r.right) * 0.5f, (r.top + r.bottom) * 0.5f, rad, 0xFF5252, 1.5f * s, 0.8f);
@@ -78,7 +85,7 @@ void MainWindow::DrawTabStrip() {
 
         // Rozet kutusuz, profil renginde mono metin, daima tam alfa:
         const uint32_t badgeBase = p.accent ? p.accent : userAc;
-        const uint32_t badgeCol = cur ? theme::Mix(badgeBase, 0xFFFFFF, 0.30f) : badgeBase;
+        const uint32_t badgeCol = (cur || isDragged) ? theme::Mix(badgeBase, 0xFFFFFF, 0.30f) : badgeBase;
 
         const std::wstring& badge = p.badge;
         float badgeW = 0.0f;
@@ -114,7 +121,7 @@ void MainWindow::DrawTabStrip() {
                 m_r.Text(lab, r, badgeCol, fBadge, Renderer::Align::Center, true, true);
             }
             m_r.PopClip();
-            continue;
+            return;
         }
 
         float x = r.left + padL;
@@ -139,11 +146,9 @@ void MainWindow::DrawTabStrip() {
 
         float textRight = r.right - padR;
 
-        const D2D1_RECT_F cb = (i < L.tabClose.size()) ? L.tabClose[i]
-                                                       : D2D1::RectF(0, 0, 0, 0);
         if (cb.right > cb.left) {
-            textRight = cb.left - closeGap;   // yuva daima ayrilir, baslik zipla
-            if (cur || hover) {               // glif kosullu
+            textRight = cb.left - closeGap;   // yuva daima ayrilir, baslik ziplamaz
+            if (!isDragged && (cur || hover)) { // suruklenirken x gizlenir
                 const bool hotX = (m_hoverClose == (int)ti);
                 const bool downX = (m_pressClose == (int)ti);
                 if (hotX) m_r.FillRound(cb, dp(4.0f), theme::Red, downX ? 0.34f : 0.20f);
@@ -192,14 +197,51 @@ void MainWindow::DrawTabStrip() {
                 lab = FitTitle(m_r, src, titleW, fTitle, true);
             }
             if (!lab.empty()) {
-                const uint32_t tc = (live || cur) ? theme::TextHi
+                const uint32_t tc = (live || cur || isDragged) ? theme::TextHi
                                   : hover ? theme::Text : theme::TextMuted;
                 m_r.Text(lab, D2D1::RectF(x, r.top, textRight, r.bottom),
-                         tc, fTitle, Renderer::Align::Left, cur);
+                         tc, fTitle, Renderer::Align::Left, cur || isDragged);
             }
         }
 
         m_r.PopClip();
+    };
+
+    for (size_t i = 0; i < L.tabs.size(); ++i) {
+        const size_t ti = L.tabFirst + i;
+        if (ti >= m_tabs.size() || !m_tabs[ti]) continue;
+
+        const D2D1_RECT_F& r = L.tabs[i];
+        if (r.right - r.left <= 1.0f) continue;
+
+        if (activeDrag && (int)ti == m_tabDragIndex) {
+            const float rad = std::floor((r.bottom - r.top) * 0.5f);
+            m_r.FillRound(r, rad, theme::Ac(), 0.08f);
+            m_r.StrokeRound(r, rad, theme::Ac(), std::max(1.0f, std::floor(1.2f * s)), 0.40f);
+            continue;
+        }
+
+        const D2D1_RECT_F cb = (i < L.tabClose.size()) ? L.tabClose[i]
+                                                       : D2D1::RectF(0, 0, 0, 0);
+        drawTabPill(ti, r, cb, false);
+    }
+
+    if (activeDrag) {
+        const float pillW = L.tabs[0].right - L.tabs[0].left;
+        const float stripMinL = L.tabs.front().left;
+        const float stripMaxR = L.tabs.back().right;
+        const float dragLeft = std::floor(std::clamp(m_tabDragCurX - m_tabDragGrabOffX, stripMinL,
+                                                     std::max(stripMinL, stripMaxR - pillW)));
+        const D2D1_RECT_F dragRect = D2D1::RectF(dragLeft, L.tabs[0].top, dragLeft + pillW, L.tabs[0].bottom);
+        D2D1_RECT_F dragCb = D2D1::RectF(0, 0, 0, 0);
+        if (L.tabTier == 2) {
+            const float closeW = dp(16.0f);
+            const float cPadR  = dp(10.0f);
+            const float cy = (dragRect.top + dragRect.bottom) * 0.5f;
+            const float cR = dragRect.right - cPadR;
+            dragCb = D2D1::RectF(cR - closeW, cy - closeW * 0.5f, cR, cy + closeW * 0.5f);
+        }
+        drawTabPill((size_t)m_tabDragIndex, dragRect, dragCb, true);
     }
 
     // Tasma cipi
@@ -319,6 +361,159 @@ int MainWindow::HitTabClose(int px, int py) const {
         }
     }
     return -1;
+}
+
+bool MainWindow::MoveTab(size_t from, size_t to, bool saveSession) {
+    if (from >= m_tabs.size() || to >= m_tabs.size() || from == to) return false;
+
+    auto rotateElem = [from, to](auto& vec) {
+        if (from < to) {
+            std::rotate(vec.begin() + (ptrdiff_t)from,
+                        vec.begin() + (ptrdiff_t)from + 1,
+                        vec.begin() + (ptrdiff_t)to + 1);
+        } else {
+            std::rotate(vec.begin() + (ptrdiff_t)to,
+                        vec.begin() + (ptrdiff_t)from,
+                        vec.begin() + (ptrdiff_t)from + 1);
+        }
+    };
+
+    rotateElem(m_tabs);
+    if (from < m_tabLayouts.size() && to < m_tabLayouts.size()) {
+        rotateElem(m_tabLayouts);
+    }
+    if (from < m_labelCache.size() && to < m_labelCache.size()) {
+        rotateElem(m_labelCache);
+    }
+
+    auto remapIdx = [from, to](size_t& idx) {
+        if (idx == from) idx = to;
+        else if (from < to && idx > from && idx <= to) --idx;
+        else if (from > to && idx >= to && idx < from) ++idx;
+    };
+
+    remapIdx(m_active);
+    if (m_renamingTab) {
+        remapIdx(m_renameTabIdx);
+    }
+
+    m_hoverClose = -1;
+    m_pressClose = -1;
+    ComputeLayout();
+    m_dirty = true;
+    if (saveSession) {
+        SaveSession();
+    }
+    return true;
+}
+
+void MainWindow::BeginTabDrag(size_t index, float mouseX) {
+    if (index >= m_tabs.size() || m_tabs.size() <= 1) return;
+    m_tabDragIndex = (int)index;
+    m_tabDragOrigin = (int)index;
+    m_tabDragging = false;
+    m_tabDragMoved = false;
+    m_tabDragStartX = mouseX;
+    m_tabDragCurX = mouseX;
+    m_tabDragScrollTick = 0;
+    m_tabDragGrabOffX = (index >= m_lay.tabFirst && (index - m_lay.tabFirst) < m_lay.tabs.size())
+        ? (mouseX - m_lay.tabs[index - m_lay.tabFirst].left)
+        : 0.0f;
+    SetCapture(m_hwnd);
+}
+
+void MainWindow::UpdateTabDrag(float mouseX) {
+    if (m_tabDragIndex < 0 || (size_t)m_tabDragIndex >= m_tabs.size() ||
+        m_tabs.size() <= 1 || m_lay.tabs.empty()) {
+        EndTabDrag(false);
+        return;
+    }
+
+    const float threshold = std::max(5.0f, std::floor(6.0f * m_lay.scale));
+    if (!m_tabDragging) {
+        if (std::fabs(mouseX - m_tabDragStartX) < threshold) return;
+        m_tabDragging = true;
+        m_hoverClose = -1;
+        m_pressClose = -1;
+    }
+
+    m_tabDragCurX = mouseX;
+
+    const float pillW = m_lay.tabs[0].right - m_lay.tabs[0].left;
+    const float stripMinL = m_lay.tabs.front().left;
+    const float stripMaxR = m_lay.tabs.back().right;
+    const float rawLeft = mouseX - m_tabDragGrabOffX;
+    const float dragLeft = std::clamp(rawLeft, stripMinL, std::max(stripMinL, stripMaxR - pillW));
+    const float dragCenter = dragLeft + pillW * 0.5f;
+
+    size_t bestSlot = 0;
+    float bestDist = 1e30f;
+    for (size_t k = 0; k < m_lay.tabs.size(); ++k) {
+        const float cx = (m_lay.tabs[k].left + m_lay.tabs[k].right) * 0.5f;
+        const float d = std::fabs(dragCenter - cx);
+        if (d < bestDist) {
+            bestDist = d;
+            bestSlot = k;
+        }
+    }
+
+    size_t targetIdx = std::min(m_tabs.size() - 1, m_lay.tabFirst + bestSlot);
+
+    if (m_lay.hidden > 0) {
+        const int64_t now = NowTicks();
+        const int64_t freq = TickFreq();
+        const double elapsedMs = (m_tabDragScrollTick == 0 || freq <= 0)
+            ? 1000.0
+            : (double)(now - m_tabDragScrollTick) * 1000.0 / (double)freq;
+        if (elapsedMs >= 140.0) {
+            if (rawLeft < stripMinL - pillW * 0.25f &&
+                m_lay.tabFirst > 0 && targetIdx == m_lay.tabFirst) {
+                targetIdx = m_lay.tabFirst - 1;
+                m_tabDragScrollTick = now;
+            } else if (rawLeft + pillW > stripMaxR + pillW * 0.25f &&
+                       (m_lay.tabFirst + m_lay.tabs.size()) < m_tabs.size() &&
+                       targetIdx == m_lay.tabFirst + m_lay.tabs.size() - 1) {
+                targetIdx = m_lay.tabFirst + m_lay.tabs.size();
+                m_tabDragScrollTick = now;
+            }
+        }
+    }
+
+    if (targetIdx != (size_t)m_tabDragIndex) {
+        if (MoveTab((size_t)m_tabDragIndex, targetIdx, false)) {
+            m_tabDragIndex = (int)targetIdx;
+            m_tabDragMoved = true;
+        }
+    }
+
+    m_hoverTab = m_tabDragIndex;
+    m_dirty = true;
+}
+
+void MainWindow::EndTabDrag(bool commit) {
+    if (m_tabDragIndex < 0) return;
+
+    const bool wasDragging = m_tabDragging;
+    const bool moved = m_tabDragMoved;
+    const int cur = m_tabDragIndex;
+    const int orig = m_tabDragOrigin;
+
+    m_tabDragIndex = -1;
+    m_tabDragOrigin = -1;
+    m_tabDragging = false;
+    m_tabDragMoved = false;
+    m_tabDragScrollTick = 0;
+
+    ReleaseCapture();
+    m_in.down = false;
+
+    if (!commit && wasDragging && moved && cur >= 0 && orig >= 0 && cur != orig &&
+        (size_t)cur < m_tabs.size() && (size_t)orig < m_tabs.size()) {
+        MoveTab((size_t)cur, (size_t)orig, false);
+    } else if (commit && moved) {
+        SaveSession();
+    }
+    m_dirty = true;
 }
 
 } // namespace ft

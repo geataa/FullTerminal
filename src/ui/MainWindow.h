@@ -178,6 +178,10 @@ private:
     size_t ExportKubeconfigToTerminals(bool onlyActiveTab = false, bool onlyIdlePrompt = false, const std::wstring& explicitPath = L"");
     void CloseTab(size_t index);
     void SelectTab(size_t index);
+    bool MoveTab(size_t from, size_t to, bool saveSession = true);
+    void BeginTabDrag(size_t index, float mouseX);
+    void UpdateTabDrag(float mouseX);
+    void EndTabDrag(bool commit);
     void NewSftpTab(const Host* host = nullptr);
     bool NewK8sTab();
     TerminalTab* Active();
@@ -424,6 +428,14 @@ private:
     int  m_pressClose = -1;
     size_t m_tabScroll = 0;
     std::vector<LabelCache> m_labelCache;
+    int     m_tabDragIndex = -1;
+    int     m_tabDragOrigin = -1;
+    bool    m_tabDragging = false;
+    bool    m_tabDragMoved = false;
+    float   m_tabDragStartX = 0.0f;
+    float   m_tabDragGrabOffX = 0.0f;
+    float   m_tabDragCurX = 0.0f;
+    int64_t m_tabDragScrollTick = 0;
     bool m_focused = true;
     bool m_dirty = true;
     bool m_cursorOn = true;

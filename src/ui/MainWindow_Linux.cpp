@@ -524,6 +524,8 @@ void MainWindow::LinuxUpdateCursor(int x, int y) {
                (m_quakeResizing || (y >= (int)m_r.Height() - QuakeGrip() && !overStatusBtns))) {
         // Guake: alt kenar yukseklik tutamagi
         want = 2;
+    } else if (m_tabDragging) {
+        want = 1;
     } else if (const int dir = LinuxHitResizeDir(x, y); dir >= 0) {
         want = 3 + dir;
     } else if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 && m_view == View::Terminal) {
@@ -750,6 +752,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_KILLFOCUS:
+        if (m_tabDragIndex >= 0) EndTabDrag(true);
         m_focused = false;
         m_dirty = true;
         return 0;
@@ -850,6 +853,11 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
                 m_quakeFull = false;
             }
             m_dirty = true;
+            return 0;
+        }
+        if (m_tabDragIndex >= 0) {
+            m_in.mx = (float)x; m_in.my = (float)y;
+            UpdateTabDrag((float)x);
             return 0;
         }
         m_in.mx = (float)x; m_in.my = (float)y;
@@ -1026,7 +1034,12 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         const int t = HitTab(x, y);
-        if (t >= 0) { SelectTab((size_t)t); SetView(View::Terminal); return 0; }
+        if (t >= 0) {
+            SelectTab((size_t)t);
+            SetView(View::Terminal);
+            BeginTabDrag((size_t)t, (float)x);
+            return 0;
+        }
 
         if (y < (int)m_lay.titleH && !InQuake()) {
             lnx::StartMoveResize(m_hwnd, 8);
@@ -1103,6 +1116,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (y < (int)m_lay.titleH) {
+            if (m_tabDragIndex >= 0) EndTabDrag(false);
             int hit = HitTab(x, y);
             if (hit >= 0 && (size_t)hit < m_tabs.size()) {
                 StartRenameTab((size_t)hit);
@@ -1158,6 +1172,12 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
             m_dirty = true;
             return 0;
         }
+        if (m_tabDragIndex >= 0) {
+            m_in.mx = (float)GET_X_LPARAM(lp);
+            m_in.my = (float)GET_Y_LPARAM(lp);
+            EndTabDrag(true);
+            return 0;
+        }
         m_in.down = false;
         m_in.clicked = true;
         m_in.mx = (float)GET_X_LPARAM(lp);
@@ -1194,6 +1214,7 @@ LRESULT MainWindow::WndProc(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONDOWN: {
         const int mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
         if (DrawerUp() || m_renamingTab || m_sftpRenamePrompt || m_sftpNewFolderPrompt || m_sftpNewFilePrompt) return 0;
+        if (m_tabDragIndex >= 0) { EndTabDrag(false); return 0; }
         const int btn = (msg == WM_MBUTTONDOWN) ? 1 : 2;
         if (m_view == View::Terminal && m_mouseBtn < 0 && MouseReporting((wp & MK_SHIFT) != 0)) {
             int col, row;
