@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 if(WIN32)
-    project(FullTerminal VERSION 1.4.0 LANGUAGES C CXX RC)
+    project(FullTerminal VERSION 1.4.1 LANGUAGES C CXX RC)
 else()
-    project(FullTerminal VERSION 1.4.0 LANGUAGES C CXX)
+    project(FullTerminal VERSION 1.4.1 LANGUAGES C CXX)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)

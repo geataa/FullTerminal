@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 VERSION="$(sed -n 's/^#define FT_VERSION "\(.*\)"/\1/p' "${ROOT_DIR}/src/core/Version.h" | tr -d '\r')"
-VERSION="${VERSION:-1.4.0}"
+VERSION="${VERSION:-1.4.1}"
 TAG="v${VERSION}-debian"
 TITLE="FullTerminal v${VERSION} (Debian / Ubuntu Linux x64) — Database & Terminal Workspace"
 NOTES="${ROOT_DIR}/docs/releases/${TAG}.md"

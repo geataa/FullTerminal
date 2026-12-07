@@ -14,7 +14,7 @@
   <img alt="Renderer" src="https://img.shields.io/badge/Renderer-Direct2D%20%7C%20OpenGL-45B5AC?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Debian%20%7C%20Ubuntu-0078D6?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green?style=flat-square">
-  <a href="https://github.com/geataa/FullTerminal/releases"><img alt="Release" src="https://img.shields.io/badge/Release-v1.4.0-blue?style=flat-square"></a>
+  <a href="https://github.com/geataa/FullTerminal/releases"><img alt="Release" src="https://img.shields.io/badge/Release-v1.4.1-blue?style=flat-square"></a>
   <img alt="Built with Claude, Antigravity and Codex" src="https://img.shields.io/badge/Built%20with-Claude%20%7C%20Antigravity%20%7C%20Codex-8A2BE2?style=flat-square">
 </p>
 
@@ -45,7 +45,7 @@ All heavy client engines (**OpenSSL 3.6.5**, **PostgreSQL `libpq` 18.7**, **Mari
 | Distribution / Platform | Artifact | Notes |
 | :--- | :--- | :--- |
 | **Windows 10 (1809+) / 11** | `FullTerminal.exe` / Portable `.zip` | Single portable executable, static CRT, no runtime dependencies. |
-| **Debian 12+ / Ubuntu 22.04+** | `fullterminal_*_amd64.deb` | `sudo apt install ./fullterminal_1.4.0_amd64.deb` (config in `~/.config/fullterminal/`). |
+| **Debian 12+ / Ubuntu 22.04+** | `fullterminal_*_amd64.deb` | `sudo apt install ./fullterminal_1.4.1_amd64.deb` (config in `~/.config/fullterminal/`). |
 | **Any Linux x64 Desktop** | `FullTerminal-*-x86_64.AppImage` | `chmod +x` and run; create adjacent `portable_data/` for portable mode. |
 | **Portable Linux Folder** | `FullTerminal-*-linux-x64-portable.tar.gz` | Extract and run `./FullTerminal` with local `portable_data/`. |
 
@@ -136,6 +136,7 @@ make release
 | `Ctrl + Shift + Up / Down` | Jump to previous / next command prompt (OSC 133) |
 | `F12` | Toggle Quake / Visor console drop-down |
 | `Double-Click Tab` | Rename tab (preserved across pane splits) |
+| `Drag & Drop Tab` | Reorder top tabs smoothly (press `Esc` to cancel; order persists in session) |
 
 ---
 
