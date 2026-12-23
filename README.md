@@ -14,7 +14,7 @@
   <img alt="Renderer" src="https://img.shields.io/badge/Renderer-Direct2D%20%7C%20OpenGL-45B5AC?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20Debian%20%7C%20Ubuntu-0078D6?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green?style=flat-square">
-  <a href="https://github.com/geataa/FullTerminal/releases"><img alt="Release" src="https://img.shields.io/badge/Release-v1.4.1-blue?style=flat-square"></a>
+  <a href="https://github.com/geataa/FullTerminal/releases"><img alt="Release" src="https://img.shields.io/badge/Release-v1.4.2-blue?style=flat-square"></a>
   <img alt="Built with Claude, Antigravity and Codex" src="https://img.shields.io/badge/Built%20with-Claude%20%7C%20Antigravity%20%7C%20Codex-8A2BE2?style=flat-square">
 </p>
 
@@ -45,7 +45,7 @@ All heavy client engines (**OpenSSL 3.6.5**, **PostgreSQL `libpq` 18.7**, **Mari
 | Distribution / Platform | Artifact | Notes |
 | :--- | :--- | :--- |
 | **Windows 10 (1809+) / 11** | `FullTerminal.exe` / Portable `.zip` | Single portable executable, static CRT, no runtime dependencies. |
-| **Debian 12+ / Ubuntu 22.04+** | `fullterminal_*_amd64.deb` | `sudo apt install ./fullterminal_1.4.1_amd64.deb` (config in `~/.config/fullterminal/`). |
+| **Debian 12+ / Ubuntu 22.04+** | `fullterminal_*_amd64.deb` | `sudo apt install ./fullterminal_1.4.2_amd64.deb` (config in `~/.config/fullterminal/`). |
 | **Any Linux x64 Desktop** | `FullTerminal-*-x86_64.AppImage` | `chmod +x` and run; create adjacent `portable_data/` for portable mode. |
 | **Portable Linux Folder** | `FullTerminal-*-linux-x64-portable.tar.gz` | Extract and run `./FullTerminal` with local `portable_data/`. |
 
@@ -68,12 +68,14 @@ All heavy client engines (**OpenSSL 3.6.5**, **PostgreSQL `libpq` 18.7**, **Mari
 
 ### 🌐 SSH Hub, Persistent SFTP & Kubernetes Switcher
 * Visual SSH host inventory with `ProxyJump`, tag filtering, identity management, and `HashKnownHosts` verification.
-* Dual-pane persistent SFTP explorer with 30-second directory caching, clickable column sorting (`▲` / `▼`), `+ File` / `+ Folder` modals, external drag-and-drop / file picker upload HUD, and full keyboard navigation.
+* Dual-pane persistent SFTP explorer with 30-second directory caching, clickable column sorting (`▲` / `▼`), `+ File` / `+ Folder` modals, external drag-and-drop / file picker upload HUD, and full keyboard navigation. Deleting and overwriting always ask first, folders are deleted with their contents (with progress and cancel), and downloads replace the local file only when complete.
 * Kubernetes multi-YAML import, scrollable cluster switcher, per-tab `KUBECONFIG` isolation, and 1-click `kubectl apply -f -` snippet streaming.
 
 ### 🗄️ Native Databases and SQL Workspaces
 * Embedded static engines for **SQLite 3.54.1**, **PostgreSQL (`libpq` 18.7)**, **MySQL / MariaDB (`Connector/C` 3.4.11)**, and **SQL Server (`FreeTDS` 1.5.21)**, plus optional external **ODBC** on Windows.
-* **4-mode TLS selector** (**Auto / Prefer**, **Disabled**, **Require (Self-signed)**, **Verify CA**), automatic PostgreSQL default database resolution, live schema filtering, in-place database switching, SQL editor (`F5` / `Ctrl+Enter` / `Esc`), parameterized table CRUD with savepoints, and CSV/JSON/chart export.
+* **4-mode TLS selector** (**Auto / Prefer**, **Disabled**, **Require (Self-signed)**, **Verify CA**), automatic PostgreSQL default database resolution, live schema filtering, in-place database switching, parameterized table CRUD with savepoints, and charts.
+* SQL editor with highlighting, line numbers, encrypted per-connection history, and a statement time limit: `Ctrl+Enter` runs the statement at the caret, `F5` the selection, `Ctrl+Shift+Enter` everything, `Esc` cancels.
+* Filter operators, row count and paging, indexes / foreign keys / DDL view, JSON cell inspector, and streaming export of all rows to CSV, JSON, or SQL. Plain reads stop at the grid limit, so multi-million-row tables open at once.
 
 ### 🔄 Persistent Background PTY Daemon, Session Recording & MCP Bridge
 * Keeps local shells alive across GUI restarts (`--daemon`) via Windows named pipes or Linux UNIX sockets (`0600`), replaying up to **256 KiB** of scrollback.
