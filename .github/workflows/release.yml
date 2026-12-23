@@ -2,7 +2,7 @@ name: Build and Release FullTerminal
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, 'release/**']
     tags: ['v*']
   pull_request:
     branches: [main, master]
@@ -99,7 +99,7 @@ jobs:
             build-essential pkg-config cmake bison flex m4 perl curl \
             libx11-dev libxi-dev libgl1-mesa-dev libfreetype6-dev libfontconfig1-dev \
             xvfb xauth mesa-utils libgl1-mesa-dri fonts-ubuntu fonts-noto-color-emoji \
-            python3 python3-pil file libfuse2 openssh-client
+            python3 python3-pil file libfuse2 openssh-client openssh-sftp-server
 
       - name: Cache static Linux native database & TLS libraries
         uses: actions/cache@v4
@@ -116,6 +116,27 @@ jobs:
       - name: Run automated Linux test suite under Xvfb
         run: |
           xvfb-run -a -s "-screen 0 1600x1000x24 +extension GLX +render -noreset" make -j"$(nproc)" test
+
+      # The runner image ships both servers, stopped. The passwords only exist on this throwaway machine.
+      - name: Check PostgreSQL and MySQL adapters against live servers
+        timeout-minutes: 10
+        env:
+          PGHOST: 127.0.0.1
+          PGDATABASE: ft_test
+          PGUSER: postgres
+          PGPASSWORD: ci-only
+          PGSSLMODE: disable
+          FT_MYSQL_HOST: 127.0.0.1
+          FT_MYSQL_DATABASE: ft_test
+          FT_MYSQL_USER: root
+          FT_MYSQL_PASSWORD: root
+        run: |
+          sudo systemctl start postgresql.service mysql.service
+          sudo -u postgres env -u PGHOST -u PGPASSWORD -u PGDATABASE psql -v ON_ERROR_STOP=1 -c "ALTER USER postgres PASSWORD 'ci-only'" -c "CREATE DATABASE ft_test"
+          mysql --protocol=tcp -h 127.0.0.1 -uroot -proot -e "CREATE DATABASE ft_test"
+          mkdir -p build/linux/test-runs/live && cd build/linux/test-runs/live
+          ../../tests/test_database_native --postgres-live
+          ../../tests/test_database_native --mysql-live
 
       - name: Package .deb, AppImage, Portable Tarball & SHA256SUMS
         run: |
@@ -161,7 +182,7 @@ jobs:
         id: meta
         run: |
           VERSION="$(sed -n 's/^#define FT_VERSION "\(.*\)"/\1/p' src/core/Version.h | tr -d '\r')"
-          VERSION="${VERSION:-1.4.1}"
+          VERSION="${VERSION:-1.4.2}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           elif [[ -n "${{ inputs.release_tag }}" ]]; then
