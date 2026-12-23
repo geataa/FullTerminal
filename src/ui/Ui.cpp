@@ -340,13 +340,66 @@ bool Ui::Row(int id, const D2D1_RECT_F& r, bool selected, uint32_t stripe) {
 
 // --------------------------------------------------------- metin girdisi ----
 
-void Ui::ForgetArea(int id){m_areaHistory.erase(id);m_areaScrolls.erase(id);if(m_focus==id)SetFocus(0);}
+void Ui::ForgetArea(int id) {
+    m_areas.erase(id);
+    if (m_focus == id) SetFocus(0);
+}
 
 std::wstring Ui::SelectedText(int id, const std::wstring& text) const {
-    if(m_focus!=id || m_caret<0 || m_anchor<0)return {};
-    const auto lo=(size_t)std::min({m_caret,m_anchor,(int)text.size()});
-    const auto hi=(size_t)std::min(std::max(m_caret,m_anchor),(int)text.size());
-    return text.substr(lo,hi-lo);
+    int caret = m_caret, anchor = m_anchor;
+    if (m_focus != id) {
+        const auto found = m_areas.find(id);
+        if (found == m_areas.end() || !SameText(found->second.text, text)) return {};
+        caret = found->second.caret;
+        anchor = found->second.anchor;
+    }
+    if (caret < 0 || anchor < 0) return {};
+    const auto lo = (size_t)std::min({ caret, anchor, (int)text.size() });
+    const auto hi = (size_t)std::min(std::max(caret, anchor), (int)text.size());
+    return text.substr(lo, hi - lo);
+}
+
+size_t Ui::CaretAt(int id, const std::wstring& text) const {
+    int caret = m_caret;
+    if (m_focus != id) {
+        const auto found = m_areas.find(id);
+        caret = found == m_areas.end() ? -1 : found->second.caret;
+    }
+    return caret < 0 ? text.size() : std::min((size_t)caret, text.size());
+}
+
+void Ui::FocusArea(int id) {
+    if (m_focus == id) return;
+    SetFocus(id);
+    const auto found = m_areas.find(id);
+    if (found == m_areas.end()) return;
+    m_caret = found->second.caret;
+    m_anchor = found->second.anchor;
+}
+
+void Ui::LayoutArea(AreaState& area, const std::wstring& text, const AreaOptions& options, size_t wrap) {
+    area.text = text;
+    area.lines.clear();
+    for (size_t cur = 0;;) {
+        const size_t nl = text.find(L'\n', cur);
+        size_t at = cur, len = (nl == std::wstring::npos ? text.size() : nl) - cur;
+        if (len > 0 && text[cur + len - 1] == L'\r') --len;
+        while (wrap > 1 && len > wrap) {
+            const size_t take = IsLowSurrogate(text[at + wrap]) ? wrap - 1 : wrap;
+            area.lines.push_back({ at, take });
+            at += take;
+            len -= take;
+        }
+        area.lines.push_back({ at, len });
+        if (nl == std::wstring::npos) break;
+        cur = nl + 1;
+    }
+    if (options.sql) area.spans = db::HighlightSql(text, options.flavor);
+    else area.spans.clear();
+    area.sql = options.sql;
+    area.flavor = options.flavor;
+    area.wrap = wrap;
+    area.ready = true;
 }
 
 int Ui::CaretFromX(const std::wstring& shown, float px, float relX, bool mono) {
@@ -505,6 +558,7 @@ void Ui::EditTextArea(std::wstring& text) {
         m_anchor = std::clamp(m_anchor < 0 ? m_caret : m_anchor, 0, n);
     };
     clampAll();
+    if (m_in->keys.empty() && m_in->chars.empty()) return;
 
     auto hasSel = [&] { return m_caret != m_anchor; };
     auto selLo  = [&] { return std::min(m_caret, m_anchor); };
@@ -526,7 +580,7 @@ void Ui::EditTextArea(std::wstring& text) {
     auto pasteIn = [&] {
         std::wstring cb = ClipboardGetText(m_owner);
         if (cb.empty()) return;
-        constexpr size_t kMaxAreaPaste = 65536;
+        constexpr size_t kMaxAreaPaste = 1024 * 1024;   // SQL dosyasi siniriyla ayni
         if (cb.size() > kMaxAreaPaste) cb.resize(kMaxAreaPaste);
         std::wstring norm;
         norm.reserve(cb.size());
@@ -778,127 +832,141 @@ bool Ui::Field(int id, const D2D1_RECT_F& r, std::wstring& text,
 }
 
 bool Ui::TextArea(int id, const D2D1_RECT_F& r, std::wstring& text,
-                  const std::wstring& placeholder, bool mono, bool sql) {
+                  const std::wstring& placeholder, bool mono, const AreaOptions& options) {
     const bool hot = Hot(r);
     const float pad = std::floor(8 * m_s);
     const float size = 11.5f * m_s;
     const float lineH = std::floor(17.0f * m_s);
-    const D2D1_RECT_F inner = D2D1::RectF(r.left + pad, r.top + pad, r.right - pad, r.bottom - pad);
+    auto& area = m_areas[id];
+    const float digitW = std::max(1.0f, m_r.MeasureText(L"0", size, false, mono));
+    size_t wrap = area.wrap;
+    const auto refresh = [&] {
+        if (!area.ready || area.sql != options.sql || area.flavor != options.flavor || area.wrap != wrap || !SameText(area.text, text)) {
+            LayoutArea(area, text, options, wrap);
+        }
+    };
+    wrap = options.wrap ? (size_t)std::max(8.0f, (r.right - r.left - 2 * pad - 6 * m_s) / digitW) : 0;
+    // Icerik disaridan degistiyse (yeni sorgu, baska kayit) geri alma gecmisi gecersizdir.
+    if (area.ready && !SameText(area.text, text)) { area.undo.clear(); area.redo.clear(); }
+    refresh();
+
+    const float gutter = options.lineNumbers
+        ? std::ceil(std::max<size_t>(2, std::to_wstring(area.lines.size()).size()) * digitW + 14 * m_s) : 0.0f;
+    const D2D1_RECT_F inner = D2D1::RectF(r.left + pad + gutter, r.top + pad, r.right - pad, r.bottom - pad);
     const float innerH = std::max(1.0f, inner.bottom - inner.top);
-    const std::wstring before = text;
-    const int oldCaret=m_caret,oldAnchor=m_anchor;
-    auto& history=m_areaHistory[id];
-    if(history.last!=text){history.undo.clear();history.redo.clear();history.last=text;}
-    bool historyAction=false;
-    const bool hadInput=m_in&&(!m_in->keys.empty()||!m_in->chars.empty());
-    if(m_focus==id&&m_in)for(auto it=m_in->keys.begin();it!=m_in->keys.end();) {
-        if(it->ctrl&&(it->vk=='Z'||it->vk=='Y')) {
-            const bool redo=it->vk=='Y'||it->shift;
-            auto& from=redo?history.redo:history.undo;auto& to=redo?history.undo:history.redo;
-            if(!from.empty()){to.push_back({text,m_caret,m_anchor});auto snap=std::move(from.back());from.pop_back();text=std::move(snap.text);m_caret=snap.caret;m_anchor=snap.anchor;}
-            it=m_in->keys.erase(it);historyAction=true;
-        } else ++it;
-    }
+    const auto lineOf = [&](int pos) {
+        const auto after = std::upper_bound(area.lines.begin(), area.lines.end(), (size_t)std::max(0, pos),
+                                            [](size_t p, const AreaLine& line) { return p < line.start; });
+        return std::max(0, (int)(after - area.lines.begin()) - 1);
+    };
+    const auto caretFromMouse = [&] {
+        const int line = std::clamp((int)((m_in->my - inner.top + area.scroll) / lineH), 0, (int)area.lines.size() - 1);
+        const float shift = (m_focus == id) ? m_fieldOffset : 0.0f;
+        return (int)area.lines[line].start +
+               CaretFromX(text.substr(area.lines[line].start, area.lines[line].len), size, m_in->mx - inner.left + shift, mono);
+    };
 
-    // Line spans olustur
-    struct LineSpan { size_t start; size_t len; };
-    std::vector<LineSpan> lines;
-    size_t cur = 0;
-    while (cur <= text.size()) {
-        size_t nl = text.find(L'\n', cur);
-        if (nl == std::wstring::npos) {
-            size_t len = text.size() - cur;
-            if (len > 0 && text[cur + len - 1] == L'\r') --len;
-            lines.push_back({ cur, len });
-            break;
-        } else {
-            size_t len = nl - cur;
-            if (len > 0 && text[cur + len - 1] == L'\r') --len;
-            lines.push_back({ cur, len });
-            cur = nl + 1;
-        }
-    }
-    if (lines.empty()) lines.push_back({ 0, 0 });
-
-    float& scrollY = m_areaScrolls[id];
-
+    const bool hadInput = m_in && (!m_in->keys.empty() || !m_in->chars.empty());
+    bool changed = false;
     if (m_in) {
-        if (hot && m_in->wheel != 0) {
-            scrollY = std::max(0.0f, scrollY - m_in->wheel * lineH * 3.0f);
-        }
-
+        if (hot && m_in->wheel != 0) area.scroll = std::max(0.0f, area.scroll - m_in->wheel * lineH * 3.0f);
         if (hot && m_in->down && m_dragField != id && PressIn(r)) {
+            const int caret = caretFromMouse();
             SetFocus(id);
             m_dragField = id;
-            int lIdx = std::clamp((int)((m_in->my - inner.top + scrollY) / lineH), 0, (int)lines.size() - 1);
-            std::wstring lineStr = text.substr(lines[lIdx].start, lines[lIdx].len);
-            int cIdx = CaretFromX(lineStr, size, m_in->mx - inner.left + ((m_focus==id)?m_fieldOffset:0.f), mono);
-            m_caret = m_anchor = (int)(lines[lIdx].start + cIdx);
+            m_caret = m_anchor = caret;
         } else if (m_dragField == id && m_in->down) {
-            int lIdx = std::clamp((int)((m_in->my - inner.top + scrollY) / lineH), 0, (int)lines.size() - 1);
-            std::wstring lineStr = text.substr(lines[lIdx].start, lines[lIdx].len);
-            int cIdx = CaretFromX(lineStr, size, m_in->mx - inner.left + ((m_focus==id)?m_fieldOffset:0.f), mono);
-            m_caret = (int)(lines[lIdx].start + cIdx);
+            m_caret = caretFromMouse();
         }
         if (hot && m_in->dblClick && m_focus == id) {
-            m_anchor = 0;
-            m_caret = (int)text.size();
+            if (options.sql || options.readOnly) {
+                const auto word = [](wchar_t c) { return c == L'_' || c == L'$' || iswalnum(c) != 0; };
+                size_t from = (size_t)std::clamp(caretFromMouse(), 0, (int)text.size()), to = from;
+                while (from > 0 && word(text[from - 1])) --from;
+                while (to < text.size() && word(text[to])) ++to;
+                m_anchor = (int)from;
+                m_caret = (int)to;
+            } else {
+                m_anchor = 0;
+                m_caret = (int)text.size();
+            }
         }
     }
 
     const bool focused = (m_focus == id);
-    if (focused) {
-        EditTextArea(text);
-        lines.clear();
-        cur = 0;
-        while (cur <= text.size()) {
-            size_t nl = text.find(L'\n', cur);
-            if (nl == std::wstring::npos) {
-                size_t len = text.size() - cur;
-                if (len > 0 && text[cur + len - 1] == L'\r') --len;
-                lines.push_back({ cur, len });
-                break;
-            } else {
-                size_t len = nl - cur;
-                if (len > 0 && text[cur + len - 1] == L'\r') --len;
-                lines.push_back({ cur, len });
-                cur = nl + 1;
+    if (focused && hadInput) {
+        if (options.readOnly) {
+            m_in->chars.clear();
+            std::erase_if(m_in->keys, [](const UiKey& k) {
+                const bool move = k.vk == VK_LEFT || k.vk == VK_RIGHT || k.vk == VK_UP || k.vk == VK_DOWN || k.vk == VK_HOME || k.vk == VK_END;
+                return !move && !(k.ctrl && (k.vk == 'A' || k.vk == 'C'));
+            });
+            EditTextArea(text);
+        } else {
+            bool stepped = false;
+            for (auto it = m_in->keys.begin(); it != m_in->keys.end();) {
+                if (!it->ctrl || (it->vk != 'Z' && it->vk != 'Y')) { ++it; continue; }
+                const bool redo = it->vk == 'Y' || it->shift;
+                auto& from = redo ? area.redo : area.undo;
+                auto& to = redo ? area.undo : area.redo;
+                if (!from.empty()) {
+                    to.push_back({ text, m_caret, m_anchor });
+                    auto snap = std::move(from.back());
+                    from.pop_back();
+                    text = std::move(snap.text);
+                    m_caret = snap.caret;
+                    m_anchor = snap.anchor;
+                    changed = true;
+                }
+                it = m_in->keys.erase(it);
+                stepped = true;
+            }
+            const int oldCaret = m_caret, oldAnchor = m_anchor;
+            std::wstring before = text;
+            EditTextArea(text);
+            if (!SameText(text, before)) {
+                changed = true;
+                if (!stepped) {
+                    area.undo.push_back({ std::move(before), oldCaret, oldAnchor });
+                    area.redo.clear();
+                    size_t memory = 0;
+                    for (const auto& item : area.undo) memory += item.text.size() * sizeof(wchar_t);
+                    size_t drop = 0;
+                    while (drop < area.undo.size() && (area.undo.size() - drop > 64 || memory > 16 * 1024 * 1024))
+                        memory -= area.undo[drop++].text.size() * sizeof(wchar_t);
+                    area.undo.erase(area.undo.begin(), area.undo.begin() + (ptrdiff_t)drop);
+                }
             }
         }
-        if (lines.empty()) lines.push_back({ 0, 0 });
+        refresh();
+    } else if (focused) {
+        EditTextArea(text); // imleci gecerli araliga ceker
+    }
+    if (focused) {
+        area.caret = m_caret;
+        area.anchor = m_anchor;
     }
 
+    const auto& lines = area.lines;
     const float totalContentH = lines.size() * lineH;
     const float maxScroll = std::max(0.0f, totalContentH - innerH);
-    if (focused && m_in && (hadInput || m_in->down || text != before)) {
-        int cL = 0;
-        for (int i = 0; i < (int)lines.size(); ++i) {
-            size_t nextStart = (i + 1 < (int)lines.size()) ? lines[i + 1].start : (text.size() + 1);
-            if ((size_t)m_caret < nextStart || i == (int)lines.size() - 1) {
-                cL = i;
-                break;
-            }
-        }
-        const float caretTop = cL * lineH;
-        if (caretTop < scrollY) scrollY = caretTop;
-        if (caretTop + lineH > scrollY + innerH) scrollY = caretTop + lineH - innerH;
+    const int caretLine = focused ? lineOf(m_caret) : 0;
+    const float caretX = !focused ? 0.0f
+        : m_r.MeasureText(text.substr(lines[caretLine].start,
+                                      std::min(lines[caretLine].len, (size_t)std::max(0, m_caret) - lines[caretLine].start)), size, false, mono);
+    if (focused && m_in && (hadInput || m_in->down || changed)) {
+        const float caretTop = caretLine * lineH;
+        if (caretTop < area.scroll) area.scroll = caretTop;
+        if (caretTop + lineH > area.scroll + innerH) area.scroll = caretTop + lineH - innerH;
     }
-    scrollY = std::clamp(scrollY, 0.0f, maxScroll);
-    if(focused) {
-        size_t start=0;for(const auto& line:lines)if(line.start<=(size_t)std::max(0,m_caret))start=line.start;
-        float caretX=m_r.MeasureText(text.substr(start,(size_t)std::max(0,m_caret)-(size_t)start),size,false,mono);
-        float width=std::max(20.f,inner.right-inner.left-4*m_s);
-        if(caretX-m_fieldOffset>width)m_fieldOffset=caretX-width;
-        if(caretX<m_fieldOffset)m_fieldOffset=caretX;
-        m_fieldOffset=std::max(0.f,m_fieldOffset);
+    area.scroll = std::clamp(area.scroll, 0.0f, maxScroll);
+    if (focused) {
+        const float width = std::max(20.f, inner.right - inner.left - 4 * m_s);
+        if (caretX - m_fieldOffset > width) m_fieldOffset = caretX - width;
+        if (caretX < m_fieldOffset) m_fieldOffset = caretX;
+        m_fieldOffset = std::max(0.f, m_fieldOffset);
     }
-    const float textLeft=inner.left-(focused?m_fieldOffset:0.f);
-    const auto spans=sql?db::HighlightSql(text):std::vector<db::Span>{};
-    if(text!=before&&!historyAction){history.undo.push_back({before,oldCaret,oldAnchor});history.redo.clear();}
-    size_t memory=0;for(auto i=history.undo.rbegin();i!=history.undo.rend();++i)memory+=i->text.size()*sizeof(wchar_t);
-    while(history.undo.size()>64||memory>16*1024*1024){memory-=history.undo.front().text.size()*sizeof(wchar_t);history.undo.erase(history.undo.begin());}
-    history.last=text;
-
+    const float textLeft = inner.left - (focused ? m_fieldOffset : 0.f);
 
     const float rad = std::floor(4 * m_s);
     m_r.FillRound(r, rad, theme::Sunken);
@@ -918,78 +986,89 @@ bool Ui::TextArea(int id, const D2D1_RECT_F& r, std::wstring& text,
             pcur = pnl + 1;
         }
         m_r.PopClip();
-        return text != before;
+        return changed;
+    }
+
+    const int first = std::clamp((int)(area.scroll / lineH), 0, (int)lines.size() - 1);
+    const int last = std::min((int)lines.size(), first + (int)(innerH / lineH) + 2);
+    if (gutter > 0.0f) {
+        const D2D1_RECT_F strip = D2D1::RectF(r.left + 1, inner.top, inner.left - std::floor(6 * m_s), inner.bottom);
+        m_r.Line(strip.right, r.top + 3 * m_s, strip.right, r.bottom - 3 * m_s, theme::Border, 1.0f);
+        m_r.PushClip(strip);
+        for (int i = first; i < last; ++i) {
+            const float ly = inner.top + i * lineH - area.scroll;
+            m_r.Text(std::to_wstring(i + 1), D2D1::RectF(strip.left, ly, strip.right - std::floor(5 * m_s), ly + lineH),
+                     focused && i == caretLine ? theme::Text : theme::TextDim, 10.0f * m_s, Renderer::Align::Right, false, mono);
+        }
+        m_r.PopClip();
     }
 
     m_r.PushClip(inner);
-
     const int selStart = std::min(m_caret, m_anchor);
     const int selEnd   = std::max(m_caret, m_anchor);
     const bool hasSel  = (focused && m_caret != m_anchor);
+    auto span = std::partition_point(area.spans.begin(), area.spans.end(),
+                                     [&](const db::Span& item) { return item.start + item.length <= lines[first].start; });
 
-    for (int i = 0; i < (int)lines.size(); ++i) {
-        const float ly = inner.top + i * lineH - scrollY;
-        if (ly + lineH < inner.top || ly > inner.bottom) continue;
-
+    for (int i = first; i < last; ++i) {
+        const float ly = inner.top + i * lineH - area.scroll;
         const size_t lineStart = lines[i].start;
-        const size_t lineLen   = lines[i].len;
-        const std::wstring lineStr = text.substr(lineStart, lineLen);
+        const size_t lineEnd   = lineStart + lines[i].len;
 
         if (hasSel) {
-            const int lineStartI = (int)lineStart;
-            const int lineEndI   = (int)(lineStart + lineLen);
-            const int sLo = std::max(selStart, lineStartI);
-            const int sHi = std::min(selEnd, lineEndI);
+            const int sLo = std::max(selStart, (int)lineStart);
+            const int sHi = std::min(selEnd, (int)lineEnd);
             if (sLo < sHi) {
-                const float x1 = textLeft + m_r.MeasureText(lineStr.substr(0, (size_t)(sLo - lineStartI)), size, false, mono);
-                const float x2 = textLeft + m_r.MeasureText(lineStr.substr(0, (size_t)(sHi - lineStartI)), size, false, mono);
+                const float x1 = textLeft + m_r.MeasureText(text.substr(lineStart, (size_t)sLo - lineStart), size, false, mono);
+                const float x2 = textLeft + m_r.MeasureText(text.substr(lineStart, (size_t)sHi - lineStart), size, false, mono);
                 m_r.Fill(D2D1::RectF(x1, ly, x2, ly + lineH), theme::Ac(), 0.35f);
             }
         }
 
-        if(!sql)m_r.Text(lineStr,D2D1::RectF(textLeft,ly,std::max(inner.right,textLeft+m_r.MeasureText(lineStr,size,false,mono)+1),ly+lineH),theme::TextHi,size,Renderer::Align::Left,false,mono);
-        else for(const auto& span:spans) {
-            if(span.start+span.length<=lineStart)continue;
-            if(span.start>=lineStart+lineLen)break;
-            const auto from=std::max(span.start,lineStart),to=std::min(span.start+span.length,lineStart+lineLen);
-            uint32_t color=theme::TextHi;
-            switch(span.kind){case db::Syntax::Keyword:color=0x73BFF2;break;case db::Syntax::String:color=0xA8CB8B;break;case db::Syntax::Comment:color=theme::TextDim;break;case db::Syntax::Number:color=0xDEAD77;break;default:break;}
-            const float sx=textLeft+m_r.MeasureText(text.substr(lineStart,from-lineStart),size,false,mono);
-            const auto segment=text.substr(from,to-from);const float sw=m_r.MeasureText(segment,size,false,mono);
-            if(sx+sw>=inner.left&&sx<inner.right)m_r.Text(segment,D2D1::RectF(sx,ly,sx+sw+1,ly+lineH),color,size,Renderer::Align::Left,false,mono);
+        if (!options.sql) {
+            const std::wstring line = text.substr(lineStart, lines[i].len);
+            m_r.Text(line, D2D1::RectF(textLeft, ly, std::max(inner.right, textLeft + m_r.MeasureText(line, size, false, mono) + 1), ly + lineH),
+                     theme::TextHi, size, Renderer::Align::Left, false, mono);
+            continue;
+        }
+        while (span != area.spans.end() && span->start + span->length <= lineStart) ++span;
+        float sx = textLeft;
+        for (auto part = span; part != area.spans.end() && part->start < lineEnd && sx < inner.right; ++part) {
+            const size_t from = std::max(part->start, lineStart), to = std::min(part->start + part->length, lineEnd);
+            uint32_t color = theme::TextHi;
+            switch (part->kind) {
+            case db::Syntax::Keyword: color = 0x73BFF2; break;
+            case db::Syntax::String:  color = 0xA8CB8B; break;
+            case db::Syntax::Comment: color = theme::TextDim; break;
+            case db::Syntax::Number:  color = 0xDEAD77; break;
+            default: break;
+            }
+            const std::wstring segment = text.substr(from, to - from);
+            const float sw = m_r.MeasureText(segment, size, false, mono);
+            if (sx + sw >= inner.left && segment.find_first_not_of(L' ') != std::wstring::npos) {
+                m_r.Text(segment, D2D1::RectF(sx, ly, sx + sw + 1, ly + lineH), color, size, Renderer::Align::Left, false, mono);
+            }
+            sx += sw;
         }
     }
 
     if (focused && m_caretOn) {
-        int cL = 0, cC = 0;
-        for (int i = 0; i < (int)lines.size(); ++i) {
-            size_t nextStart = (i + 1 < (int)lines.size()) ? lines[i + 1].start : (text.size() + 1);
-            if ((size_t)m_caret < nextStart || i == (int)lines.size() - 1) {
-                cL = i;
-                cC = std::min((int)lines[i].len, (int)((size_t)m_caret - lines[i].start));
-                break;
-            }
-        }
-        const float caretY = inner.top + cL * lineH - scrollY;
+        const float caretY = inner.top + caretLine * lineH - area.scroll;
         if (caretY + lineH >= inner.top && caretY <= inner.bottom) {
-            const std::wstring linePrefix = text.substr(lines[cL].start, (size_t)cC);
-            const float caretX = textLeft + m_r.MeasureText(linePrefix, size, false, mono);
-            m_r.Line(caretX, caretY + std::floor(1 * m_s), caretX, caretY + lineH - std::floor(1 * m_s), theme::TextHi, std::max(1.5f, std::floor(1.8f * m_s)));
+            m_r.Line(textLeft + caretX, caretY + std::floor(1 * m_s), textLeft + caretX, caretY + lineH - std::floor(1 * m_s),
+                     theme::TextHi, std::max(1.5f, std::floor(1.8f * m_s)));
         }
     }
-
-    if (maxScroll > 0.0f) {
-        const float barTrackH = innerH;
-        const float barThumbH = std::max(std::floor(20 * m_s), barTrackH * (innerH / totalContentH));
-        const float thumbY = inner.top + (scrollY / maxScroll) * (barTrackH - barThumbH);
-        const float sbW = std::floor(3 * m_s);
-        const D2D1_RECT_F thumbR = D2D1::RectF(r.right - sbW - std::floor(3 * m_s), thumbY, r.right - std::floor(3 * m_s), thumbY + barThumbH);
-        m_r.FillRound(thumbR, sbW * 0.5f, 0x4A5568, 0.6f);
-    }
-
     m_r.PopClip();
 
-    return text != before;
+    if (maxScroll > 0.0f) {
+        const float barThumbH = std::max(std::floor(20 * m_s), innerH * (innerH / totalContentH));
+        const float thumbY = inner.top + (area.scroll / maxScroll) * (innerH - barThumbH);
+        const float sbW = std::floor(3 * m_s);
+        m_r.FillRound(D2D1::RectF(r.right - sbW - std::floor(3 * m_s), thumbY, r.right - std::floor(3 * m_s), thumbY + barThumbH),
+                      sbW * 0.5f, 0x4A5568, 0.6f);
+    }
+    return changed;
 }
 
 // ------------------------------------------------------- sayi / renk -------

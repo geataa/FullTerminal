@@ -130,6 +130,7 @@ void Renderer::Shutdown() {
     m_ready = false;
     m_glyphAtlas.clear();
     m_styleMetrics.clear();
+    m_textWidths.clear();
     if (m_atlasTex && m_glContext && m_xdisplay) {
         glDeleteTextures(1, &m_atlasTex);
         m_atlasTex = 0;
@@ -413,6 +414,7 @@ void Renderer::ComputeMetrics() {
     // Atlasi ve metrik onbellegini sifirla
     m_glyphAtlas.clear();
     m_styleMetrics.clear();
+    m_textWidths.clear();
     m_atlasNextX = 2;
     m_atlasNextY = 2;
     m_atlasRowH = 0;
@@ -677,6 +679,7 @@ const Renderer::GlyphInfo* Renderer::GetOrLoadGlyph(int styleIdx, int pixelSize,
 }
 
 bool Renderer::Begin() {
+    if (m_drawing) return false;
     if (!m_ready || !m_xdisplay || !m_glContext) return false;
 
     if ((m_width == 0 || m_height == 0) && m_hwnd) {
@@ -967,6 +970,14 @@ float Renderer::MeasureText(const std::wstring& s, float sizePx, bool semibold, 
     const int px = std::clamp((int)std::lround(sizePx), 8, 96);
     const float fallbackAdv = std::max(1.0f, sizePx * 0.55f);
 
+    constexpr size_t kCachedText = 512, kCachedWidths = 16384;
+    const uint64_t key = ((uint64_t)styleIdx << 32) | (uint32_t)std::lround(sizePx * 100.0f);
+    const bool cached = s.size() <= kCachedText;
+    if (cached) {
+        const auto found = m_textWidths.find(TextRef{ key, s });
+        if (found != m_textWidths.end()) return found->second;
+    }
+
     float maxW = 0.0f;
     float lineW = 0.0f;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -988,7 +999,12 @@ float Renderer::MeasureText(const std::wstring& s, float sizePx, bool semibold, 
         const auto* g = GetOrLoadGlyph(styleIdx, px, (char32_t)u);
         lineW += (g && g->advance > 0.0f) ? g->advance : fallbackAdv;
     }
-    return std::max(maxW, lineW);
+    const float width = std::max(maxW, lineW);
+    if (cached) {
+        if (m_textWidths.size() >= kCachedWidths) m_textWidths.clear();
+        m_textWidths.emplace(TextKey{ key, s }, width);
+    }
+    return width;
 }
 
 void Renderer::Text(const std::wstring& s, const D2D1_RECT_F& r, uint32_t color,

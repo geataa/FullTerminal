@@ -1188,6 +1188,12 @@ bool MainWindow::Tick() {
         }
     }
 
+    SaveDatabaseHistory();
+    // Disa aktarma ilerlemesi yalniz sayac degistigi icin saniyede birkac kez cizilir.
+    if (auto* tab = Active(); tab && tab->Database() && tab->Database()->Exporting() && GetTickCount64() - m_dbProgressTick > 200) {
+        m_dbProgressTick = GetTickCount64();
+        changed = true;
+    }
     for (size_t i=m_tabs.size(); i-- > 0;) {
         if (auto* db=m_tabs[i]->Database(); db && db->closeRequested && !db->busy) { CloseTab(i); changed=true; }
     }
@@ -1749,6 +1755,14 @@ void MainWindow::Render() {
         m_in.mx = m_in.my = -1.0f;
         m_dirty = true;
     }
+    if (m_sftpPickUploadPending) {
+        SftpController* target = m_sftpPickUploadPending;
+        m_sftpPickUploadPending = nullptr;
+        if (IsLiveSftpController(target)) {
+            PickAndUploadExternalFiles(target);
+        }
+    }
+    if (m_sftpRequest.action != SftpAction::None) RunSftpRequest(std::exchange(m_sftpRequest, {}));
 
     ++m_frameCount;
     const int64_t now = NowTicks();
@@ -2030,7 +2044,7 @@ std::shared_ptr<TerminalTab> MainWindow::RestoreTabFromNode(const ft::json::Valu
             auto profile=p;
             if(nodeVal.has("databaseName"))profile.database=Utf8ToWide(nodeVal["databaseName"].as_string());
             if(nodeVal.has("databaseConnectionName"))profile.name=Utf8ToWide(nodeVal["databaseConnectionName"].as_string());
-            auto tab=std::make_shared<TerminalTab>();tab->StartDatabase(profile,false);tab->SetCustomTitle(Utf8ToWide(customTitle));tab->SetAutoTitle(Utf8ToWide(nodeVal["autoTitle"].as_string()));return tab;
+            auto tab=std::make_shared<TerminalTab>();tab->StartDatabase(profile,false);if(tab->Database())tab->Database()->history=db::LoadHistory(m_dataDir,profile.id);tab->SetCustomTitle(Utf8ToWide(customTitle));tab->SetAutoTitle(Utf8ToWide(nodeVal["autoTitle"].as_string()));return tab;
         }
         return nullptr;
     }
@@ -2966,7 +2980,8 @@ void MainWindow::CloseTab(size_t index) {
         if (db->busy) { db->closeRequested=true; db->Cancel(); Toast(TrText(L"Cancelling database operation before closing...",L"Kapatmadan önce veritabanı işlemi iptal ediliyor...")); return; }
         db->closeRequested=false;
         if (db->HasUnsaved() && MessageBoxW(m_hwnd, TrText(L"Close this connection? Unsaved SQL will be discarded and pending transactions rolled back.",L"Bağlantı kapatılsın mı? Kaydedilmemiş SQL silinecek, bekleyen işlemler geri alınacak."), L"FullTerminal", MB_OKCANCEL|MB_ICONQUESTION)!=IDOK) return;
-        for(const auto& doc:db->documents)m_ui.ForgetArea(doc.editorId);
+        SaveDatabaseHistory();
+        for(const auto& doc:db->documents)ForgetDatabaseAreas(doc);
     }
     if (index < m_tabLayouts.size() && m_tabLayouts[index]) {
         for (auto& t : m_tabLayouts[index]->GetAllTabs()) {
@@ -3594,7 +3609,7 @@ void MainWindow::ShowTabContextMenu(size_t tabIdx, POINT screenPt) {
     }
 }
 
-void MainWindow::OpenRemoteFile(const std::wstring& remoteFileName) {
+void MainWindow::OpenRemoteFile(const std::wstring& remoteFileName, bool link) {
     SftpController* sftp = m_sftp.get();
     if (m_view == View::Terminal && Active() && Active()->IsSftp()) {
         sftp = Active()->Sftp();
@@ -3609,8 +3624,12 @@ void MainWindow::OpenRemoteFile(const std::wstring& remoteFileName) {
     CreateDirectoryW(destDir.c_str(), nullptr);
     std::wstring destFile = destDir + FT_PATH_SEP + remoteFileName;
 
-    Toast(std::wstring(TrText(L"Downloading and opening file: ", L"Dosya indiriliyor ve açılıyor: ")) + remoteFileName);
     std::wstring error;
+    if (link) {
+        if (!sftp->OpenRemoteLink(remoteFileName, destFile, &error)) Toast(error);
+        return;
+    }
+    Toast(std::wstring(TrText(L"Downloading and opening file: ", L"Dosya indiriliyor ve açılıyor: ")) + remoteFileName);
     if (!sftp->PreviewFile(remoteFileName, destFile, &error)) Toast(error);
 }
 
@@ -3698,27 +3717,19 @@ void MainWindow::ShowSftpContextMenu(POINT screenPt, int clientX, int clientY) {
 
     switch (cmd) {
     case CmdOpen:
-        if (isDirectory) {
-            if (isRemote) sftp->RemoteNavigateDown(selItem);
-            else sftp->LocalNavigateDown(selItem);
-        } else if (isRemote) {
-            OpenRemoteFile(selItem);
+        if (isRemote) {
+            OpenRemoteEntry(sftp, *selected);
+        } else if (isDirectory) {
+            sftp->LocalNavigateDown(selItem);
         } else {
             std::wstring fullPath = sftp->LocalPath();
-            if (fullPath.back() != L'\\') fullPath += L'\\';
+            if (!fullPath.empty() && fullPath.back() != L'\\' && fullPath.back() != L'/') fullPath += FT_PATH_SEP;
             fullPath += selItem;
             ShellExecuteW(nullptr, L"open", fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
         break;
     case CmdTransfer:
-        if (isRemote) {
-            std::wstring err;
-            if (!sftp->DownloadSelected(selItem, &err)) Toast(err);
-        } else {
-            std::wstring err;
-            if (!sftp->UploadSelected(selItem, &err)) Toast(err);
-        }
-        m_dirty = true;
+        RunSftpRequest({ isRemote ? SftpAction::Download : SftpAction::Upload, sftp, isRemote, selItem });
         break;
     case CmdUploadExternal:
         PickAndUploadExternalFiles(sftp);
@@ -3733,17 +3744,9 @@ void MainWindow::ShowSftpContextMenu(POINT screenPt, int clientX, int clientY) {
         m_in.px = m_in.py = -1.0f;
         m_dirty = true;
         break;
-    case CmdDelete: {
-        std::wstring err;
-        if (isRemote) {
-            if (!sftp->DeleteRemoteItem(selItem, isDirectory, &err)) Toast(err);
-            m_sftpSelRemote.clear();
-        } else {
-            if (!sftp->DeleteLocalItem(selItem, isDirectory, &err)) Toast(err);
-            m_sftpSelLocal.clear();
-        }
+    case CmdDelete:
+        RunSftpRequest({ SftpAction::Delete, sftp, isRemote, selItem });
         break;
-    }
     case CmdCopyPath: {
         std::wstring p;
         if (isRemote) {
@@ -3902,40 +3905,36 @@ bool MainWindow::HandleSftpKey(WPARAM vk, bool ctrl, bool shift) {
         return true;
     }
 
-    const auto items = remote ? sftp->GetFilteredRemote(m_sftpRemoteFilter)
-                              : sftp->GetFilteredLocal(m_sftpLocalFilter);
+    const auto& items = remote ? sftp->GetFilteredRemote(m_sftpRemoteFilter)
+                               : sftp->GetFilteredLocal(m_sftpLocalFilter);
     if (items.empty()) return false;
 
     std::wstring& sel = remote ? m_sftpSelRemote : m_sftpSelLocal;
     auto it = std::find_if(items.begin(), items.end(), [&](const FileItem& fi) { return fi.name == sel; });
 
-    if (vk == VK_DOWN) {
-        if (it == items.end()) sel = items.front().name;
-        else if (it + 1 != items.end()) sel = (it + 1)->name;
-        m_dirty = true;
-        return true;
-    }
-    if (vk == VK_UP) {
-        if (it == items.end()) sel = items.back().name;
-        else if (it != items.begin()) sel = (it - 1)->name;
+    if (vk == VK_DOWN || vk == VK_UP || vk == VK_NEXT || vk == VK_PRIOR || vk == VK_HOME || vk == VK_END) {
+        const int last = (int)items.size() - 1, page = std::max(1, m_sftpPageRows - 1);
+        int row = it == items.end() ? -1 : (int)(it - items.begin());
+        switch (vk) {
+        case VK_DOWN:  row = row + 1; break;
+        case VK_UP:    row = row < 0 ? last : row - 1; break;
+        case VK_NEXT:  row = std::max(row, 0) + page; break;
+        case VK_PRIOR: row = row - page; break;
+        case VK_HOME:  row = 0; break;
+        default:       row = last; break;
+        }
+        sel = items[(size_t)std::clamp(row, 0, last)].name;
+        m_sftpFollowSelection = true;
         m_dirty = true;
         return true;
     }
     if (vk == VK_RETURN && it != items.end()) {
-        if (it->isDir) {
-            if (remote) {
-                if (!sftp->Busy()) {
-                    if (it->name == L"..") sftp->RemoteNavigateUp();
-                    else sftp->RemoteNavigateDown(it->name);
-                    m_sftpRemoteScroll = 0.0f;
-                }
-            } else {
-                if (it->name == L"..") sftp->LocalNavigateUp();
-                else sftp->LocalNavigateDown(it->name);
-                m_sftpLocalScroll = 0.0f;
-            }
-        } else if (remote) {
-            OpenRemoteFile(it->name);
+        if (remote) {
+            if (!sftp->Busy()) OpenRemoteEntry(sftp, *it);
+        } else if (it->isDir) {
+            if (it->name == L"..") sftp->LocalNavigateUp();
+            else sftp->LocalNavigateDown(it->name);
+            m_sftpLocalScroll = 0.0f;
         } else {
             std::wstring fullPath = sftp->LocalPath();
             if (!fullPath.empty() && fullPath.back() != L'\\' && fullPath.back() != L'/') fullPath += FT_PATH_SEP;
@@ -3955,21 +3954,26 @@ bool MainWindow::HandleSftpKey(WPARAM vk, bool ctrl, bool shift) {
         return true;
     }
     if (vk == VK_DELETE && it != items.end() && it->name != L"..") {
-        std::wstring err;
-        if (remote) {
-            if (!sftp->Busy() && !sftp->DeleteRemoteItem(it->name, it->isDir, &err)) Toast(err);
-        } else {
-            if (!sftp->DeleteLocalItem(it->name, it->isDir, &err)) Toast(err);
-        }
-        sel.clear();
-        m_dirty = true;
+        if (!remote || !sftp->Busy()) RunSftpRequest({ SftpAction::Delete, sftp, remote, it->name });
         return true;
     }
     return false;
 }
 
+bool MainWindow::IsLiveSftpController(const SftpController* sftp) const {
+    if (!sftp) return false;
+    if (sftp == m_sftp.get()) return true;
+    for (const auto& layout : m_tabLayouts) {
+        if (!layout) continue;
+        for (const auto& tab : layout->GetAllTabs()) {
+            if (tab && tab->Sftp() == sftp) return true;
+        }
+    }
+    return false;
+}
+
 void MainWindow::PickAndUploadExternalFiles(SftpController* sftp) {
-    if (!sftp || sftp->RemoteState() != SftpConnectionState::Connected) {
+    if (!IsLiveSftpController(sftp) || sftp->RemoteState() != SftpConnectionState::Connected) {
         Toast(Tr(Msg::ToastNotConnected));
         return;
     }
@@ -3992,30 +3996,118 @@ void MainWindow::PickAndUploadExternalFiles(SftpController* sftp) {
 
     if (!GetOpenFileNameW(&ofn)) return;
 
+    fileBuf.back() = L'\0';
+    if (fileBuf.size() >= 2) fileBuf[fileBuf.size() - 2] = L'\0';
     std::vector<std::wstring> selected;
+    const wchar_t* const bufEnd = fileBuf.data() + fileBuf.size();
     const wchar_t* p = fileBuf.data();
-    std::wstring first(p);
+    if (p >= bufEnd) return;
+    std::wstring first(p, wcsnlen(p, static_cast<size_t>(bufEnd - p)));
     if (first.empty()) return;
 
     p += first.size() + 1;
-    if (*p == L'\0') {
+    if (p >= bufEnd || *p == L'\0') {
         selected.push_back(std::move(first));
     } else {
         std::wstring dir = std::move(first);
         if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += FT_PATH_SEP;
-        while (*p != L'\0') {
-            std::wstring name(p);
+        while (p < bufEnd && *p != L'\0') {
+            std::wstring name(p, wcsnlen(p, static_cast<size_t>(bufEnd - p)));
+            if (name.empty()) break;
             selected.push_back(dir + name);
             p += name.size() + 1;
         }
     }
 
+    if (!IsLiveSftpController(sftp) || sftp->RemoteState() != SftpConnectionState::Connected) {
+        Toast(Tr(Msg::ToastNotConnected));
+        m_dirty = true;
+        return;
+    }
+    if (sftp->Busy()) {
+        Toast(TrText(L"Please wait for the current SFTP operation to finish.",
+                     L"Lütfen devam eden SFTP işleminin bitmesini bekleyin."));
+        m_dirty = true;
+        return;
+    }
+
     if (!selected.empty()) {
-        std::wstring error;
         m_sftpSelectingHost = false;
-        if (!sftp->UploadFiles(selected, &error)) Toast(error);
+        if (ConfirmSftpUpload(sftp, selected)) {
+            std::wstring error;
+            if (!sftp->UploadFiles(selected, &error)) Toast(error);
+        }
         m_dirty = true;
     }
+}
+
+// Ayni adli dosya/klasor sunucuda varsa sorar. Pencere acikken klasor degisirse ya da
+// oturum kapanirsa onay gecersizdir.
+bool MainWindow::ConfirmSftpUpload(SftpController* sftp, const std::vector<std::wstring>& localPaths) {
+    const auto existing = sftp->ExistingRemote(localPaths);
+    if (existing.empty()) return true;
+    std::wstring message = TrText(L"Already on the server:", L"Sunucuda zaten var:");
+    for (size_t i = 0; i < existing.size() && i < 8; ++i) message += L"\n  • " + existing[i];
+    if (existing.size() > 8) message += L"\n  … +" + std::to_wstring(existing.size() - 8);
+    message += TrText(L"\n\nOverwrite? Folders are merged; files with the same name are replaced.",
+                      L"\n\nÜzerine yazılsın mı? Klasörler birleştirilir, aynı adlı dosyaların yerine yenisi geçer.");
+    const std::wstring path = sftp->RemotePath();
+    const bool yes = MessageBoxW(m_hwnd, message.c_str(), L"FullTerminal", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+    m_dirty = true;
+    return yes && IsLiveSftpController(sftp) && sftp->RemotePath() == path;
+}
+
+void MainWindow::RunSftpRequest(SftpRequest request) {
+    SftpController* const sftp = request.controller;
+    if (!IsLiveSftpController(sftp) || request.name.empty() || request.name == L"..") return;
+    const std::wstring name = request.name;
+    const std::wstring localPath = sftp->LocalPath(), remotePath = sftp->RemotePath();
+    auto confirm = [&](const std::wstring& message) {
+        const bool yes = MessageBoxW(m_hwnd, message.c_str(), L"FullTerminal", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+        // Pencere acikken gelen bir liste yenilemesi baska bir klasoru gosteriyor olabilir.
+        return yes && IsLiveSftpController(sftp) && sftp->LocalPath() == localPath && sftp->RemotePath() == remotePath;
+    };
+    m_dirty = true;
+    std::wstring error;
+    switch (request.action) {
+    case SftpAction::Delete: {
+        const auto items = request.remote ? sftp->RemoteItems() : sftp->LocalItems();
+        const auto item = std::find_if(items.begin(), items.end(), [&](const FileItem& f) { return f.name == name; });
+        if (item == items.end()) return;
+        const std::wstring place = request.remote ? TrText(L"on the server", L"sunucudaki") : TrText(L"on this computer", L"bu bilgisayardaki");
+        std::wstring message;
+        if (item->isLink) message = I18n::CurrentLang() == LangId::Tr
+            ? L"“" + name + L"” bağlantısı silinsin mi? Gösterdiği dosya ya da klasör silinmez."
+            : L"Delete the link “" + name + L"”? The file or folder it points to is kept.";
+        else if (item->isDir) message = I18n::CurrentLang() == LangId::Tr
+            ? L"“" + name + L"” klasörü (" + place + L") içindeki her şeyle birlikte kalıcı olarak silinsin mi?\n\nBu işlem geri alınamaz."
+            : L"Permanently delete the folder “" + name + L"” " + place + L" and everything in it?\n\nThis cannot be undone.";
+        else message = I18n::CurrentLang() == LangId::Tr
+            ? L"“" + name + L"” dosyası (" + place + L") kalıcı olarak silinsin mi?\n\nBu işlem geri alınamaz."
+            : L"Permanently delete the file “" + name + L"” " + place + L"?\n\nThis cannot be undone.";
+        if (!confirm(message)) return;
+        const bool ok = request.remote ? sftp->DeleteRemoteItem(name, item->isDir, &error) : sftp->DeleteLocalItem(name, item->isDir, &error);
+        if (!ok) Toast(error);
+        else (request.remote ? m_sftpSelRemote : m_sftpSelLocal).clear();
+        return;
+    }
+    case SftpAction::Upload:
+        if (ConfirmSftpUpload(sftp, { name }) && sftp->LocalPath() == localPath && !sftp->UploadSelected(name, &error)) Toast(error);
+        return;
+    case SftpAction::Download:
+        if (sftp->ExistsLocally(name) && !confirm(L"“" + name + L"” " + TrText(
+                L"already exists in the local folder. Overwrite?\n\nFolders are merged; files with the same name are replaced.",
+                L"yerel klasörde zaten var. Üzerine yazılsın mı?\n\nKlasörler birleştirilir, aynı adlı dosyaların yerine yenisi geçer."))) return;
+        if (!sftp->DownloadSelected(name, &error)) Toast(error);
+        return;
+    case SftpAction::None: return;
+    }
+}
+
+void MainWindow::OpenRemoteEntry(SftpController* sftp, const FileItem& item) {
+    if (item.name == L"..") { sftp->RemoteNavigateUp(); m_sftpRemoteScroll = 0.0f; }
+    else if (item.isDir && !item.isLink) { sftp->RemoteNavigateDown(item.name); m_sftpRemoteScroll = 0.0f; }
+    else OpenRemoteFile(item.name, item.isLink);
 }
 
 void MainWindow::OnFilesDropped(const std::vector<std::wstring>& files, POINT pt) {
@@ -4042,7 +4134,7 @@ void MainWindow::OnFilesDropped(const std::vector<std::wstring>& files, POINT pt
         if (activeSftp->RemoteState() == SftpConnectionState::Connected) {
             std::wstring error;
             m_sftpSelectingHost = false;
-            if (!activeSftp->UploadFiles(files, &error)) Toast(error);
+            if (ConfirmSftpUpload(activeSftp, files) && !activeSftp->UploadFiles(files, &error)) Toast(error);
             m_dirty = true;
             return;
         } else {

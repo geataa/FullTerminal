@@ -1,12 +1,15 @@
 #include "ui/MainWindowInternal.h"
 #include <cassert>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include "transport/daemon/SessionDaemon.h"
 
 namespace ft {
 class DatabaseUiTest {
     static void Wait(MainWindow& w, db::Session& s) {
-        const auto until = GetTickCount64() + 8000;
+        const auto until = GetTickCount64() + 30000; // generous: shared CI machines stall
         while (s.busy && GetTickCount64() < until) {
             w.Tick();
             Sleep(1);
@@ -36,6 +39,11 @@ class DatabaseUiTest {
         w.Render();
         w.WndProc(WM_LBUTTONUP, 0, pt);
         w.Render();
+    }
+    static void CloseTable(MainWindow& w, db::Session& session, uint64_t id) {
+        w.CloseDatabaseDocument(session, id);
+        w.Render();
+        assert(!session.Find(id));
     }
 public:
     static int Wsl() {
@@ -249,6 +257,98 @@ public:
         assert(sqlDoc->inspecting);
         w.OnKeyDown(VK_ESCAPE, false);
         assert(!sqlDoc->inspecting);
+
+        // Filter bar: nothing changes until it is applied; then rows, count and export all follow it.
+        w.m_ui.SetFocus(0);
+        assert(session->Execute(editor, L"CREATE TABLE doc(id INTEGER PRIMARY KEY, owner INTEGER REFERENCES sales(id), body TEXT); CREATE INDEX doc_owner ON doc(owner);"
+            L"WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<450) INSERT INTO doc SELECT x, 1+x%4, '{\"n\":'||x||',\"tags\":[\"a\",\"b\"]}' FROM n;"));
+        Wait(w, *session);
+        session->RefreshCatalog();
+        Wait(w, *session);
+        const auto docTable = std::find_if(session->tables.begin(), session->tables.end(), [](const db::Table& t) { return t.name == L"doc"; });
+        assert(docTable != session->tables.end());
+        session->OpenTable(*docTable);
+        Wait(w, *session);
+        d = session->Active();
+        assert(d->tableView && d->result.sets[0].rows.size() == 200);
+        d->draftColumn = 0;
+        d->draftOp = db::FilterOp::Greater;
+        d->draftFilter = L"100";
+        w.Render();
+        assert(d->filterColumn == -1 && d->result.sets[0].rows[0][0].text == L"1");
+        w.m_ui.SetFocus(37290);
+        assert(w.DatabaseKey(VK_RETURN, false, false));
+        Wait(w, *session);
+        w.m_ui.SetFocus(0);
+        assert(d->filterColumn == 0 && d->result.sets[0].rows[0][0].text == L"101");
+        assert(session->CountRows(d->id));
+        Wait(w, *session);
+        assert(d->totalRows == 350);
+        assert(w.SaveScreenshot(L"database-filter.png"));
+        const auto exported = std::filesystem::absolute("ui-export.csv");
+        assert(session->Export(d->id, exported.wstring(), db::ExportFormat::Csv));
+        w.Render(); // progress pill
+        Wait(w, *session);
+        {
+            std::ifstream in(exported, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)), {});
+            assert(std::count(text.begin(), text.end(), '\n') == 351);
+        }
+        std::filesystem::remove(exported);
+
+        // Cell inspector formats JSON; structure tabs load their details on demand.
+        d->inspecting = true;
+        d->inspectRow = 0;
+        d->inspectCol = 2;
+        w.Render();
+        assert(d->inspectJson && d->inspectText.find(L"\n  \"tags\": [") != std::wstring::npos);
+        w.Render();
+        assert(w.SaveScreenshot(L"database-inspector.png"));
+        assert(w.DatabaseKey(VK_ESCAPE, false, false) && !d->inspecting);
+        d->structure = true;
+        d->structureTab = 1;
+        w.Render();
+        assert(session->busy);
+        Wait(w, *session);
+        assert(d->detailsLoaded && d->details.sets.size() == 3 && d->details.sets[0].rows.size() == 1 && d->details.sets[1].rows.size() == 1);
+        assert(w.SaveScreenshot(L"database-structure.png"));
+        for (int tab : {0, 2, 3}) { d->structureTab = tab; w.Render(); }
+        w.Render(); // a flipped swap chain returns the frame before the last one
+        assert(w.SaveScreenshot(L"database-ddl.png"));
+        d->structure = false;
+
+        // Ctrl+Enter runs the statement at the caret, Ctrl+Shift+Enter everything, F5 the selection.
+        session->active = editor;
+        sqlDoc = session->Active();
+        sqlDoc->sql = L"SELECT 1 AS a;\n\nSELECT 2 AS b;\n\nSELECT 3 AS c;";
+        w.Render();
+        w.m_ui.FocusArea(sqlDoc->editorId);
+        w.m_ui.MoveCaret((int)sqlDoc->sql.find(L"2 AS"));
+        w.Render();
+        assert(w.DatabaseKey(VK_RETURN, true, false));
+        Wait(w, *session);
+        assert(sqlDoc->result.sets.size() == 1 && sqlDoc->result.sets[0].columns[0].name == L"b");
+        assert(w.m_ui.Focus() == sqlDoc->editorId && w.m_ui.CaretAt(sqlDoc->editorId, sqlDoc->sql) == sqlDoc->sql.find(L"2 AS"));
+        assert(w.DatabaseKey(VK_RETURN, true, true));
+        Wait(w, *session);
+        assert(sqlDoc->result.sets.size() == 3);
+        w.m_ui.SelectAll();
+        w.Render();
+        w.m_ui.SetFocus(0); // a toolbar button takes the focus before it reports the click
+        assert(w.m_ui.SelectedText(sqlDoc->editorId, sqlDoc->sql) == sqlDoc->sql);
+
+        // History is kept per connection, encrypted, and can be cleared.
+        w.Tick();
+        const auto history = db::LoadHistory(w.m_dataDir, L"analytics");
+        assert(!history.empty() && std::find(history.begin(), history.end(), L"SELECT 2 AS b") != history.end());
+        {
+            std::ifstream in(std::filesystem::path(w.m_dataDir) / "sql_history.json", std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)), {});
+            assert(!text.empty() && text.find("SELECT") == std::string::npos);
+        }
+        w.ClearDatabaseHistory(L"analytics");
+        assert(session->history.empty() && db::LoadHistory(w.m_dataDir, L"analytics").empty());
+        CloseTable(w, *session, d->id);
 
         // Another connection has independent child tabs, SQL, results and selection.
         profile.id = L"second";

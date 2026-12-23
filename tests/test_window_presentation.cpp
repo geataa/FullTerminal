@@ -1,6 +1,9 @@
 #include "ui/MainWindowInternal.h"
 #include "transport/daemon/SessionDaemon.h"
 #include <cassert>
+#include <algorithm>
+#include <thread>
+#include <functional>
 #include <iostream>
 #include <filesystem>
 #include <fstream>
@@ -727,6 +730,7 @@ class WindowPresentationTest {
         w.m_view = MainWindow::View::Terminal;
         Settle(w);
     }
+    static inline HWND m_dialog = nullptr;
     static void SftpModalSortAndSessionPolicyTest(MainWindow& w) {
         const auto modalDir = std::filesystem::absolute("ui-sftp-modal-fixture");
         std::error_code ec;
@@ -805,6 +809,53 @@ class WindowPresentationTest {
         assert(w.m_sftp->LocalSortField() == SftpSortField::Type && w.m_sftp->LocalSortAsc());
         clickAt(headLeft + 20.0f, headMidY);
         assert(w.m_sftp->LocalSortField() == SftpSortField::Name && w.m_sftp->LocalSortAsc());
+
+        // 3b. Keyboard navigation keeps the selected row visible; Delete asks before touching the file
+        for (int i = 0; i < 120; ++i) {
+            wchar_t name[32]; swprintf(name, 32, L"key-%03d.txt", i);
+            std::ofstream(modalDir / name) << i;
+        }
+        w.m_sftp->RefreshLocal();
+        w.m_ui.SetFocus(0);
+        w.m_sftpFocusRemote = false;
+        w.Render();
+        assert(w.HandleSftpKey(VK_END, false, false)); w.Render();
+        assert(w.m_sftpSelLocal == L"key-119.txt" && w.m_sftpLocalScroll > 0.0f);
+        const auto visible = [&](const wchar_t* name) {
+            return std::any_of(w.m_sftpHitRows.begin(), w.m_sftpHitRows.end(), [&](const auto& row) { return row.name == name; });
+        };
+        assert(visible(L"key-119.txt") && !visible(L"key-000.txt"));
+        assert(w.HandleSftpKey(VK_PRIOR, false, false)); w.Render();
+        assert(w.m_sftpSelLocal < L"key-119.txt" && visible(w.m_sftpSelLocal.c_str()));
+        assert(w.HandleSftpKey(VK_HOME, false, false)); w.Render();
+        assert(w.m_sftpSelLocal == L".." && w.m_sftpLocalScroll == 0.0f);
+#if defined(_WIN32) // answers the real confirmation box from a second thread
+        const auto answer = [&](WPARAM button, const std::function<void()>& action) {
+            const DWORD ui = GetCurrentThreadId();
+            bool asked = false;
+            std::thread user([&] {
+                for (int i = 0; i < 2000 && !asked; ++i, Sleep(5)) {
+                    EnumThreadWindows(ui, [](HWND h, LPARAM out) -> BOOL {
+                        wchar_t cls[16]{};
+                        GetClassNameW(h, cls, 16);
+                        if (wcscmp(cls, L"#32770") != 0 || !IsWindowVisible(h)) return TRUE;
+                        *reinterpret_cast<HWND*>(out) = h;
+                        return FALSE;
+                    }, reinterpret_cast<LPARAM>(&m_dialog));
+                    if (m_dialog) { asked = true; PostMessageW(m_dialog, WM_COMMAND, button, 0); m_dialog = nullptr; }
+                }
+            });
+            action();
+            user.join();
+            assert(asked);
+        };
+        w.m_sftpSelLocal = L"key-007.txt";
+        answer(IDCANCEL, [&] { w.HandleSftpKey(VK_DELETE, false, false); });
+        assert(std::filesystem::exists(modalDir / "key-007.txt") && w.m_sftpSelLocal == L"key-007.txt");
+        answer(IDOK, [&] { w.HandleSftpKey(VK_DELETE, false, false); });
+        assert(!std::filesystem::exists(modalDir / "key-007.txt") && w.m_sftpSelLocal.empty());
+#endif
+        w.Render();
 
         // 4. Settings sessionPolicyVersion migration & explicit user preference preservation
         const auto policyDir = std::filesystem::absolute("ui-session-policy-fixture");

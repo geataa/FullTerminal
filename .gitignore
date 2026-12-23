@@ -19,6 +19,7 @@ session.json
 sessions.json
 hosts.json
 databases.json
+sql_history.json
 snippets.json
 tunnels.json
 *kubeconfig*

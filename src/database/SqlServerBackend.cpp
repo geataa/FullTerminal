@@ -5,6 +5,16 @@
 #include <mutex>
 
 namespace ft::db {
+static std::wstring TypeName(int type,int size){
+    switch(type){
+    case 34:return L"image";case 35:return L"text";case 36:return L"uniqueidentifier";case 37:case 165:return L"varbinary";case 39:case 167:return L"varchar";
+    case 38:return size==1?L"tinyint":size==2?L"smallint":size==8?L"bigint":L"int";case 40:return L"date";case 41:return L"time";case 42:return L"datetime2";case 43:return L"datetimeoffset";
+    case 45:case 173:return L"binary";case 47:case 175:return L"char";case 48:return L"tinyint";case 50:case 104:return L"bit";case 52:return L"smallint";case 56:return L"int";
+    case 58:return L"smalldatetime";case 59:return L"real";case 60:case 110:case 122:return L"money";case 61:case 111:return L"datetime";case 62:return L"float";
+    case 99:return L"ntext";case 103:case 231:return L"nvarchar";case 106:return L"decimal";case 108:return L"numeric";case 109:return size==4?L"real":L"float";
+    case 127:return L"bigint";case 239:return L"nchar";case 241:return L"xml";default:return L"TDS "+std::to_wstring(type);
+    }
+}
 class SqlServerBackend final:public NativeBackend {
     DBPROCESS* db=nullptr;
     std::atomic<bool> cancel=false;
@@ -16,8 +26,12 @@ class SqlServerBackend final:public NativeBackend {
     static int CheckInterrupt(void* db){auto* self=(SqlServerBackend*)dbgetuserdata((DBPROCESS*)db);return self&&(self->cancel||GetTickCount64()>self->deadline);}
     static int HandleInterrupt(void*){return INT_CANCEL;}
     void Close() override {if(db)dbclose(db);db=nullptr;connected=false;transaction=false;}
-    Result Error(){auto r=NativeError(diagnostic.empty()?L"SQL Server could not complete the operation.":diagnostic.c_str());r.lost=db&&dbdead(db);r.cancelled=cancel||GetTickCount64()>deadline;r.transaction=transaction;return r;}
+    Result Error(){auto r=NativeError(diagnostic.empty()?L"SQL Server could not complete the operation.":diagnostic.c_str());r.lost=db&&dbdead(db);
+        if(cancel||GetTickCount64()>deadline){r.cancelled=true;r.error=cancel?std::wstring(L"Query cancelled."):TimeoutText();}
+        r.transaction=transaction;return r;}
     Result Raw(const std::wstring& sql,const std::vector<Parameter>& params,int limit){
+        // An attention (dbcancel) ends a plain read at the grid's limit; it leaves an open transaction alone.
+        const bool early=!sink&&SqlCanStopEarly(sql,SqlFlavor::SqlServer);bool sunk=false;int skipped=0;
         diagnostic.clear();Result r;size_t bytes=0;auto text=WideToUtf8(params.empty()?sql:NumberParameters(sql,L"@ft",params.size()));
         if(params.empty()){if(dbcmd(db,text.c_str())==FAIL||dbsqlexec(db)==FAIL)return Error();}
         else{
@@ -43,27 +57,37 @@ class SqlServerBackend final:public NativeBackend {
         }
         int status;while((status=dbresults(db))!=NO_MORE_RESULTS){
             if(status==FAIL)return Error();ResultSet set;const bool keep=r.sets.size()<32;const int count=dbnumcols(db);
-            if(keep)for(int i=1;i<=count;++i){Column c;c.name=Utf8ToWide(dbcolname(db,i));c.type=L"TDS "+std::to_wstring(dbcoltype(db,i));c.size=dbcollen(db,i);DBCOL info{};info.SizeOfStruct=sizeof(info);if(dbcolinfo(db,CI_REGULAR,i,0,&info)==SUCCEED){c.nullable=info.Null!=0;c.generated=info.Identity!=0;}set.columns.push_back(std::move(c));}
+            if(keep)for(int i=1;i<=count;++i){Column c;c.name=Utf8ToWide(dbcolname(db,i));c.size=dbcollen(db,i);c.type=TypeName(dbcoltype(db,i),(int)c.size);DBCOL info{};info.SizeOfStruct=sizeof(info);if(dbcolinfo(db,CI_REGULAR,i,0,&info)==SUCCEED){c.nullable=info.Null!=0;c.generated=info.Identity!=0;}set.columns.push_back(std::move(c));}
+            if(sink&&!sunk&&count&&!sink->Begin(set.columns)){dbcancel(db);return NativeError(L"Could not create the export file.");}
             int row;while((row=dbnextrow(db))!=NO_MORE_ROWS){
                 if(row==FAIL)return Error();if(row!=REG_ROW)continue;
                 if(cancel||GetTickCount64()>deadline){dbcancel(db);return Error();}
-                if(!keep||(int)set.rows.size()>=limit||bytes>=16*1024*1024){set.limited=true;continue;}
+                if(sink?sunk:!keep||(int)set.rows.size()>=limit||bytes>=16*1024*1024){
+                    set.limited=true;
+                    if(early&&++skipped>=1000){dbcancel(db);r.sets.push_back(std::move(set));return r;}
+                    continue;
+                }
                 Row values;for(int i=1;i<=count;++i){Value v;auto* data=dbdata(db,i);const auto size=dbdatlen(db,i);auto type=dbcoltype(db,i);
                     if(data){
-                        if(type==SYBBINARY||type==SYBVARBINARY||type==SYBIMAGE){v.binary=true;v.text=L"[BINARY]";}
-                        else if(type==SYBCHAR||type==SYBVARCHAR||type==SYBTEXT||type==SYBNTEXT||type==SYBNVARCHAR)v=NativeText((char*)data,size,bytes);
+                        if(type==SYBBINARY||type==SYBVARBINARY||type==SYBIMAGE)v=NativeBinary(data,size,sink!=nullptr);
+                        else if(type==SYBCHAR||type==SYBVARCHAR||type==SYBTEXT||type==SYBNTEXT||type==SYBNVARCHAR)v=NativeText((char*)data,size,bytes,sink!=nullptr);
                         else {char buffer[4096]{};const auto n=dbconvert(db,type,data,size,SYBCHAR,(BYTE*)buffer,sizeof(buffer));if(n<0)return Error();v=NativeText(buffer,n,bytes);}
                     }values.push_back(std::move(v));
-                }set.rows.push_back(std::move(values));
+                }
+                if(!sink)set.rows.push_back(std::move(values));
+                else if(!sink->Write(values)){dbcancel(db);return NativeError(L"Could not write the export file.");}
             }
-            if(dbiscount(db))set.affected=dbcount(db);if(keep)r.sets.push_back(std::move(set));else r.information=L"Only the first 32 result sets are displayed.";
+            sunk|=count>0;
+            if(!count&&dbiscount(db))set.affected=dbcount(db);if(keep)r.sets.push_back(std::move(set));else r.information=L"Only the first 32 result sets are displayed.";
         }
         if(!diagnostic.empty())return Error();return r;
     }
     Result Execute(const std::wstring& sql,const std::vector<Parameter>& params,int limit) override {
-        current=this;cancel=false;deadline=GetTickCount64()+30000;auto r=Raw(sql,params,limit);
+        current=this;cancel=false;deadline=Deadline();auto r=Raw(sql,params,limit);
         if(!r.error.empty()&&!r.lost)dbcancel(db);
-        if(!r.lost){auto state=Raw(L"SELECT @@TRANCOUNT",{},1);
+        // The check below gets its own time and must not be mistaken for the cancelled statement.
+        cancel=false;deadline=GetTickCount64()+10000;
+        if(!r.lost){struct Pause{RowSink*& active;RowSink* saved;~Pause(){active=saved;}}pause{sink,sink};sink=nullptr;auto state=Raw(L"SELECT @@TRANCOUNT",{},1);
             if(state.error.empty()&&!state.sets.empty()&&!state.sets[0].rows.empty())transaction=state.sets[0].rows[0][0].text!=L"0";
             else {r.lost=state.lost;if(r.error.empty())r.error=state.error;}}
         r.transaction=transaction;current=nullptr;return r;
@@ -76,7 +100,7 @@ public:
         struct CurrentGuard{~CurrentGuard(){SqlServerBackend::current=nullptr;}} currentGuard;
         if(p.secretLocked)return NativeError(L"Enter the database password again on this Windows account.");
         if(p.readOnly)return NativeError(L"SQL Server requires a database login with read-only grants. Use that login and disable the client read-only option; application intent does not enforce permissions.");
-        static std::once_flag once;static bool initialized=false;std::call_once(once,[]{initialized=dbinit()==SUCCEED;if(initialized){dberrhandle(ErrorHandler);dbmsghandle(MessageHandler);dbsetlogintime(10);dbsettime(30);}});
+        static std::once_flag once;static bool initialized=false;std::call_once(once,[]{initialized=dbinit()==SUCCEED;if(initialized){dberrhandle(ErrorHandler);dbmsghandle(MessageHandler);dbsetlogintime(10);}});
         if(!initialized)return NativeError(L"Could not initialize embedded FreeTDS.");
         auto* login=dblogin();if(!login)return NativeError(L"Could not allocate SQL Server login.");
         struct LoginGuard{LOGINREC* p;~LoginGuard(){dbloginfree(p);}} guard{login};

@@ -75,7 +75,8 @@ enum class SftpConnectionState {
 
 enum class TransferKind {
     Upload,
-    Download
+    Download,
+    Delete      // bir klasorun icindekilerle birlikte silinmesi
 };
 
 enum class TransferStatus {
@@ -132,6 +133,9 @@ public:
     virtual std::wstring CurrentPath() const { return m_currentRemotePath; }
     void Cancel();
     void CancelOperation();
+    // Klasor silinirken her adimda calisir (total 0: henuz listeleniyor); false donerse islem durur.
+    // Yalnizca DeleteItem'i cagiran is parcacigindan ayarlanir.
+    std::function<bool(size_t done, size_t total)> onDeleteStep;
     bool Cancelled() const { return m_cancelled; }
     int SessionConnectCount() const { return m_connectCount.load(); }
     std::wstring LastProgressDetail() const;
@@ -144,6 +148,10 @@ protected:
 private:
     struct PersistentSession;
     void CloseSession() const;
+    bool ReadDirectory(const std::wstring& path, std::vector<FileItem>& items, std::wstring& actual, std::wstring* err) const;
+    bool DeleteTree(const std::wstring& path, std::wstring* err);
+    void ExtractProgress(const std::string& rawChunk, const std::string& screenLine,
+                         const std::function<void(int)>& cb) const;
 
     Host m_host;
     const Inventory m_inv; // immutable credentials for this connection; never read UI vectors on a worker
@@ -189,9 +197,11 @@ public:
     std::vector<FileItem> RemoteItems() const;
     const Host* ConnectedHost() const { return m_remoteFs ? &m_remoteFs->GetHost() : nullptr; }
     RemoteSftpFileSystem* RemoteFs() const { return m_remoteFs.get(); }
-    void RefreshRemote();
+    void RefreshRemote(const std::wstring& status = L""); // status: yenileme bitince durum cubugunda kalacak ileti
     void RemoteNavigateUp();
     void RemoteNavigateDown(const std::wstring& folderName);
+    // Baglantinin hedefi ancak sunucuda belli olur: klasorse girilir, dosyaysa onizlenir.
+    bool OpenRemoteLink(const std::wstring& name, const std::wstring& destination, std::wstring* err);
 
     // Transfer Islemleri
     bool UploadSelected(const std::wstring& localFileName, std::wstring* err);
@@ -206,6 +216,9 @@ public:
     bool RenameLocalItem(const std::wstring& oldName, const std::wstring& newName, std::wstring* err);
     bool UploadFiles(const std::vector<std::wstring>& paths, std::wstring* err);
     bool PreviewFile(const std::wstring& name, const std::wstring& destination, std::wstring* err);
+    // Uzerine yazma onayi icin: hedefte zaten bulunan adlar.
+    std::vector<std::wstring> ExistingRemote(const std::vector<std::wstring>& localPaths) const;
+    bool ExistsLocally(const std::wstring& name) const;
 
     // Siralama
     SftpSortField LocalSortField() const { return m_localSortField; }
@@ -242,8 +255,10 @@ public:
     }
 
     // Filtreleme
-    std::vector<FileItem> GetFilteredLocal(const std::wstring& filter) const;
-    std::vector<FileItem> GetFilteredRemote(const std::wstring& filter) const;
+    // Her karede cagrilir; liste, filtre ya da siralama degismedikce ayni dizi doner.
+    // Referans, ayni panel icin bir sonraki cagriya kadar gecerlidir.
+    const std::vector<FileItem>& GetFilteredLocal(const std::wstring& filter) const;
+    const std::vector<FileItem>& GetFilteredRemote(const std::wstring& filter) const;
 
     // Asenkron durum
     bool Busy() const { return m_busy; }
@@ -277,9 +292,22 @@ private:
     bool m_remoteSortAsc = true;
     void StartWork(std::function<std::function<void()>()> work);
     void LoadRemote(const std::wstring& path, bool connecting = false);
+    void ShowRemote(const std::wstring& path, std::vector<FileItem> items);
     bool CanModify(std::wstring* err) const;
     bool Transfer(const std::wstring& name, bool upload, std::wstring* err);
     bool MutateRemote(const std::function<bool(RemoteSftpFileSystem&, std::wstring*)>& op, std::wstring* err);
+
+    struct ListView {
+        uint64_t revision = 0;
+        std::wstring filter;
+        SftpSortField field = SftpSortField::Name;
+        bool ascending = true;
+        std::vector<FileItem> items;
+    };
+    static const std::vector<FileItem>& Filtered(ListView& view, const std::vector<FileItem>& source, uint64_t revision,
+                                                 const std::wstring& filter, SftpSortField field, bool ascending, bool remote);
+    mutable ListView m_localView, m_remoteView;
+    uint64_t m_localRevision = 1, m_remoteRevision = 1; // m_localItems / m_remoteItems her degistiginde artar
 
     std::wstring m_localPath;
     std::vector<FileItem> m_localItems;
@@ -288,8 +316,10 @@ private:
     std::vector<FileItem> m_remoteItems;
     SftpConnectionState m_remoteState = SftpConnectionState::Disconnected;
     std::wstring m_remoteError;
+    std::wstring m_statusAfterLoad;
 
     std::atomic<bool> m_busy{ false };
+    std::atomic<bool> m_transferCancelled{ false };
     mutable std::mutex m_mtx;
     std::wstring m_statusMsg;
 

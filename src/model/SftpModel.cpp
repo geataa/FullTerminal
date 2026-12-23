@@ -74,11 +74,37 @@ std::string QuoteSftp(const std::wstring& path, bool glob = false) {
     std::string result = "\"";
     for (char c : WideToUtf8(path)) {
         if (c == '\r' || c == '\n' || c == '\0') throw std::invalid_argument("SFTP paths cannot contain line breaks");
-        if (glob && (c == '*' || c == '?')) throw std::invalid_argument("Windows OpenSSH cannot safely address literal wildcard filenames");
+#if defined(_WIN32)
+        // Tirnak icindeki joker karakteri sftp kendisi '\\' ile kacirir; Windows surumu bunu yol ayirici sayar.
+        if (glob && (c == '*' || c == '?')) throw std::invalid_argument("Windows OpenSSH cannot safely address file names that contain * or ?");
+#else
+        (void)glob;
+#endif
         if (c == '\\' || c == '\"') result += '\\';
         result += c;
     }
     return result + "\"";
+}
+
+void SplitLocalPath(const std::wstring& rawPath, std::wstring& dirOut, std::wstring& nameOut) {
+    std::wstring clean = rawPath;
+    while (clean.size() > 1 && (clean.back() == L'\\' || clean.back() == L'/')) {
+        if (clean.size() == 3 && clean[1] == L':') break;
+        clean.pop_back();
+    }
+    const size_t lastSep = clean.find_last_of(L"\\/");
+    if (lastSep != std::wstring::npos) {
+        dirOut = clean.substr(0, lastSep);
+        nameOut = clean.substr(lastSep + 1);
+        if (dirOut.empty()) {
+            dirOut = L"/";
+        } else if (dirOut.size() == 2 && dirOut[1] == L':') {
+            dirOut += L"\\";
+        }
+    } else {
+        dirOut = L".";
+        nameOut = clean;
+    }
 }
 
 std::string SftpError(const std::string& output) {
@@ -440,6 +466,7 @@ struct RemoteSftpFileSystem::PersistentSession {
     bool exited = false;
     DWORD exitCode = 0;
     ULONGLONG lastActivity = 0;
+    int progressInFlight = 0;
     std::function<void(int)> progressCb;
     ConPty pty;
 
@@ -505,13 +532,66 @@ void RemoteSftpFileSystem::CloseSession() const {
         old.swap(m_session);
     }
     if (old) {
-        if (old->ready && !old->exited && !old->pty.ProcessExited() && !m_cancelled && !m_opCancelled) {
+        bool shouldSendBye = false;
+        {
+            std::lock_guard<std::mutex> lk(old->mtx);
+            shouldSendBye = old->ready && !old->exited && !m_cancelled.load() && !m_opCancelled.load();
+        }
+        if (shouldSendBye && !old->pty.ProcessExited()) {
             old->pty.Write("bye\r", 4);
         }
         old->pty.Close();
         std::lock_guard<std::mutex> lk(old->mtx);
         old->exited = true;
         old->cv.notify_all();
+    }
+}
+
+void RemoteSftpFileSystem::ExtractProgress(const std::string& rawChunk, const std::string& screenLine,
+                                           const std::function<void(int)>& cb) const {
+    if (!cb) return;
+    auto parseFrom = [&](const std::string& src) -> bool {
+        size_t pctPos = src.find('%');
+        while (pctPos != std::string::npos) {
+            size_t startDigits = pctPos;
+            while (startDigits > 0 && isdigit((unsigned char)src[startDigits - 1])) {
+                --startDigits;
+            }
+            if (startDigits < pctPos && (pctPos - startDigits) <= 3) {
+                try {
+                    int pct = std::stoi(src.substr(startDigits, pctPos - startDigits));
+                    if (pct >= 0 && pct <= 100) {
+                        std::string tail;
+                        size_t after = pctPos + 1;
+                        while (after < src.size() && src[after] != '\r' && src[after] != '\n') {
+                            tail.push_back(src[after++]);
+                        }
+                        std::string compact;
+                        bool prevSpace = true;
+                        for (char ch : tail) {
+                            if (ch == ' ' || ch == '\t') {
+                                if (!prevSpace) { compact += "  "; prevSpace = true; }
+                            } else {
+                                compact.push_back(ch);
+                                prevSpace = false;
+                            }
+                        }
+                        while (!compact.empty() && compact.back() == ' ') compact.pop_back();
+                        if (!compact.empty()) {
+                            std::lock_guard<std::mutex> plk(m_progressMtx);
+                            m_lastProgressDetail = Utf8ToWide(compact);
+                        }
+                        cb(pct);
+                        return true;
+                    }
+                } catch (...) {}
+            }
+            pctPos = src.find('%', pctPos + 1);
+        }
+        return false;
+    };
+    if (!parseFrom(screenLine)) {
+        parseFrom(StripAnsi(rawChunk));
     }
 }
 
@@ -633,54 +713,6 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
 
     std::lock_guard<std::mutex> opLock(m_opMtx);
 
-    auto extractProgress = [this](const std::string& rawChunk, const std::string& screenLine,
-                                  const std::function<void(int)>& cb) {
-        if (!cb) return;
-        auto parseFrom = [&](const std::string& src) -> bool {
-            size_t pctPos = src.find('%');
-            while (pctPos != std::string::npos) {
-                size_t startDigits = pctPos;
-                while (startDigits > 0 && isdigit((unsigned char)src[startDigits - 1])) {
-                    --startDigits;
-                }
-                if (startDigits < pctPos && (pctPos - startDigits) <= 3) {
-                    try {
-                        int pct = std::stoi(src.substr(startDigits, pctPos - startDigits));
-                        if (pct >= 0 && pct <= 100) {
-                            std::string tail;
-                            size_t after = pctPos + 1;
-                            while (after < src.size() && src[after] != '\r' && src[after] != '\n') {
-                                tail.push_back(src[after++]);
-                            }
-                            std::string compact;
-                            bool prevSpace = true;
-                            for (char ch : tail) {
-                                if (ch == ' ' || ch == '\t') {
-                                    if (!prevSpace) { compact += "  "; prevSpace = true; }
-                                } else {
-                                    compact.push_back(ch);
-                                    prevSpace = false;
-                                }
-                            }
-                            while (!compact.empty() && compact.back() == ' ') compact.pop_back();
-                            if (!compact.empty()) {
-                                std::lock_guard<std::mutex> plk(m_progressMtx);
-                                m_lastProgressDetail = Utf8ToWide(compact);
-                            }
-                            cb(pct);
-                            return true;
-                        }
-                    } catch (...) {}
-                }
-                pctPos = src.find('%', pctPos + 1);
-            }
-            return false;
-        };
-        if (!parseFrom(screenLine)) {
-            parseFrom(StripAnsi(rawChunk));
-        }
-    };
-
     auto runAttempt = [&](auto& self, bool allowReconnect) -> int {
         output.clear();
         if (err) err->clear();
@@ -704,7 +736,7 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
             sess = std::make_shared<PersistentSession>();
             PersistentSession* raw = sess.get();
 
-            sess->pty.onOutput = [this, raw, pw, &extractProgress](const char* data, size_t len) {
+            sess->pty.onOutput = [this, raw, pw](const char* data, size_t len) {
                 std::string chunk(data, len);
                 std::string screenLine;
                 std::function<void(int)> progCb;
@@ -712,10 +744,15 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
                 {
                     std::lock_guard<std::mutex> lk(raw->mtx);
                     raw->cmdBuffer.append(chunk);
+                    if (raw->progressCb && raw->cmdBuffer.size() > 2 * 1024 * 1024) {
+                        raw->cmdBuffer = raw->cmdBuffer.substr(0, 32 * 1024) + "\n" +
+                                         raw->cmdBuffer.substr(raw->cmdBuffer.size() - 1024 * 1024);
+                    }
                     raw->parser.Feed(data, len);
                     raw->lastActivity = GetTickCount64();
                     screenLine = raw->screen.CursorLineText();
                     progCb = raw->progressCb;
+                    if (progCb) ++raw->progressInFlight;
 
                     if (!raw->pwSent) {
                         std::string lower = StripAnsi(raw->cmdBuffer);
@@ -726,20 +763,27 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
                             sendPw = !pw.empty();
                         }
                     }
-                    const std::string plain = StripAnsi(raw->cmdBuffer);
-                    if (!raw->ready && plain.rfind("sftp>") != std::string::npos &&
-                        screenLine == "sftp>") {
+                    if (!raw->ready && screenLine == "sftp>" &&
+                        StripAnsi(raw->cmdBuffer).rfind("sftp>") != std::string::npos) {
                         raw->pwSent = true;
                         raw->ready = true;
                     }
                     raw->cv.notify_all();
                 }
-                if (sendPw) {
+                if (sendPw && !m_cancelled.load() && !m_opCancelled.load()) {
                     raw->pty.Write(pw.c_str(), pw.size());
                     raw->pty.Write("\r\n", 2);
                 }
                 if (progCb) {
-                    extractProgress(chunk, screenLine, progCb);
+                    struct ProgressFlightGuard {
+                        PersistentSession* session;
+                        ~ProgressFlightGuard() {
+                            std::lock_guard<std::mutex> lk(session->mtx);
+                            if (session->progressInFlight > 0) --session->progressInFlight;
+                            if (session->progressInFlight == 0) session->cv.notify_all();
+                        }
+                    } flightGuard{ raw };
+                    ExtractProgress(chunk, screenLine, progCb);
                 }
             };
 
@@ -750,8 +794,16 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
                 raw->cv.notify_all();
             };
 
+            std::vector<std::pair<std::wstring, std::wstring>> env;
+#if !defined(_WIN32)
+            // UTF-8 yereli olmadan sftp, ASCII disi adlari "\\303\\266" gibi kacirarak yazar.
+            const char* locale = nullptr;
+            for (const char* name : { "LC_ALL", "LC_CTYPE", "LANG" })
+                if (const char* value = getenv(name); value && *value) { locale = value; break; }
+            if (!locale || (!strcasestr(locale, "utf-8") && !strcasestr(locale, "utf8"))) env.emplace_back(L"LC_ALL", L"C.UTF-8");
+#endif
             std::wstring ptyErr;
-            if (!sess->pty.Start(cmd, L"", {}, 1000, 40, &ptyErr)) {
+            if (!sess->pty.Start(cmd, L"", env, 1000, 40, &ptyErr)) {
                 if (err) *err = L"ConPTY SFTP baslatilamadi: " + ptyErr;
                 return -1;
             }
@@ -805,10 +857,22 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
         }
 
         // Kalici sftp> oturumu uzerinde komutlari tek tek ve dogrulayarak calistir
+        struct ProgressGuard {
+            std::shared_ptr<PersistentSession> s;
+            void Clear() {
+                if (!s) return;
+                std::unique_lock<std::mutex> glk(s->mtx);
+                s->progressCb = nullptr;
+                s->cv.wait(glk, [&] { return s->progressInFlight == 0; });
+                s.reset();
+            }
+            ~ProgressGuard() { Clear(); }
+        };
         {
             std::lock_guard<std::mutex> lk(sess->mtx);
             sess->progressCb = onProgress;
         }
+        ProgressGuard progressGuard{ sess };
 
         for (size_t i = 0; i < commands.size(); ++i) {
             {
@@ -816,15 +880,15 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
                 sess->cmdBuffer.clear();
                 sess->lastActivity = GetTickCount64();
             }
-            const std::string wire = commands[i] + "\r";
+            const bool ignoreError = !commands[i].empty() && commands[i][0] == '-';
+            const std::string wire = (ignoreError ? commands[i].substr(1) : commands[i]) + "\r";
             sess->pty.Write(wire.data(), wire.size());
 
             std::unique_lock<std::mutex> lk(sess->mtx);
             bool promptReached = false;
             for (;;) {
-                const std::string cmdPlain = StripAnsi(sess->cmdBuffer);
-                if (cmdPlain.rfind("sftp>") != std::string::npos &&
-                    sess->screen.CursorLineText() == "sftp>") {
+                if (sess->screen.CursorLineText() == "sftp>" &&
+                    StripAnsi(sess->cmdBuffer).rfind("sftp>") != std::string::npos) {
                     promptReached = true;
                     break;
                 }
@@ -842,6 +906,7 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
                     CloseSession();
                     // Baglanti bosta iken karsi sunucu kapatmissa ilk komutta bir kez seffaf yeniden baglan
                     if (wasExisting && i == 0 && allowReconnect && SftpError(tail).empty()) {
+                        progressGuard.Clear();
                         return self(self, false);
                     }
                     output += tail;
@@ -867,20 +932,18 @@ int RemoteSftpFileSystem::RunSftpBatch(const std::string& batchCommands, std::st
 
             if (promptReached) {
                 const std::string cmdPlain = StripAnsi(sess->cmdBuffer);
-                output += cmdPlain;
-                // Basarisiz bir cd / lcd sonrasinda put/rm calistirilmasini kes; oturum canli kalir!
-                if (auto failure = SftpError(cmdPlain); !failure.empty()) {
-                    sess->progressCb = nullptr;
-                    if (err) *err = Utf8ToWide(failure);
-                    return -1;
+                if (!ignoreError) {
+                    output += cmdPlain;
+                    // Basarisiz bir cd / lcd sonrasinda put/rm calistirilmasini kes; oturum canli kalir!
+                    if (auto failure = SftpError(cmdPlain); !failure.empty()) {
+                        if (err) *err = Utf8ToWide(failure);
+                        return -1;
+                    }
                 }
             }
         }
 
-        {
-            std::lock_guard<std::mutex> lk(sess->mtx);
-            sess->progressCb = nullptr;
-        }
+        progressGuard.Clear();
         return 0;
     };
 
@@ -911,11 +974,47 @@ std::vector<FileItem> RemoteSftpFileSystem::List(const std::wstring& path, std::
         }
     }
 
+    std::wstring actual;
+    if (!ReadDirectory(p, items, actual, err)) return {};
+    if (!actual.empty()) m_currentRemotePath = actual;
+    else if (m_currentRemotePath.empty()) m_currentRemotePath = p.empty() ? L"/" : p;
+
+    std::stable_sort(items.begin(), items.end(), [](const FileItem& a, const FileItem& b) {
+        if (a.name == L"..") return b.name != L"..";
+        if (b.name == L"..") return false;
+        if (a.isDir != b.isDir) return a.isDir > b.isDir;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+
+    {
+        std::lock_guard<std::mutex> lock(m_cacheMtx);
+        const int64_t ts = (int64_t)GetTickCount64();
+        const std::wstring canonKey = normKey(m_currentRemotePath);
+        if (!canonKey.empty()) {
+            m_cache[canonKey] = { ts, m_currentRemotePath, items };
+        }
+        if (!lookupKey.empty() && lookupKey != canonKey) {
+            m_cache[lookupKey] = { ts, m_currentRemotePath, items };
+        }
+    }
+
+    return items;
+}
+
+// Klasore girip listeler; onbellege ve gosterilen yola dokunmaz.
+bool RemoteSftpFileSystem::ReadDirectory(const std::wstring& p, std::vector<FileItem>& items, std::wstring& actual, std::wstring* err) const {
+    items.clear();
+    actual.clear();
     std::string batch;
-    if (p.empty()) {
-        batch = "pwd\nls -la\n";
-    } else {
-        batch = "cd " + QuoteSftp(p) + "\npwd\nls -la\n";
+    try {
+        if (p.empty()) {
+            batch = "pwd\nls -la\n";
+        } else {
+            batch = "cd " + QuoteSftp(p) + "\npwd\nls -la\n";
+        }
+    } catch (const std::exception& ex) {
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
     }
 
     std::string out;
@@ -923,7 +1022,7 @@ std::vector<FileItem> RemoteSftpFileSystem::List(const std::wstring& path, std::
 
     if (code != 0) {
         if (err && err->empty()) *err = L"SFTP listeleme hatasi (cikis " + std::to_wstring(code) + L"):\n" + Utf8ToWide(out);
-        return items;
+        return false;
     }
 
     // SFTP pwd ve ls ciktisini ayristir
@@ -941,8 +1040,7 @@ std::vector<FileItem> RemoteSftpFileSystem::List(const std::wstring& path, std::
         if (rwdPos != std::string::npos) {
             std::string actualDir = line.substr(rwdPos + rwdPrefix.size());
             while (!actualDir.empty() && (actualDir.back() == ' ' || actualDir.back() == '\r')) actualDir.pop_back();
-            currentPath = Utf8ToWide(actualDir);
-            m_currentRemotePath = currentPath;
+            currentPath = actual = Utf8ToWide(actualDir);
             continue;
         }
 
@@ -1086,33 +1184,18 @@ std::vector<FileItem> RemoteSftpFileSystem::List(const std::wstring& path, std::
         }
     }
 
-    if (m_currentRemotePath.empty()) m_currentRemotePath = currentPath.empty() ? L"/" : currentPath;
-
-    std::stable_sort(items.begin(), items.end(), [](const FileItem& a, const FileItem& b) {
-        if (a.name == L"..") return b.name != L"..";
-        if (b.name == L"..") return false;
-        if (a.isDir != b.isDir) return a.isDir > b.isDir;
-        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
-    });
-
-    {
-        std::lock_guard<std::mutex> lock(m_cacheMtx);
-        const int64_t ts = (int64_t)GetTickCount64();
-        const std::wstring canonKey = normKey(m_currentRemotePath);
-        if (!canonKey.empty()) {
-            m_cache[canonKey] = { ts, m_currentRemotePath, items };
-        }
-        if (!lookupKey.empty() && lookupKey != canonKey) {
-            m_cache[lookupKey] = { ts, m_currentRemotePath, items };
-        }
-    }
-
-    return items;
+    return true;
 }
 
 bool RemoteSftpFileSystem::MakeDirectory(const std::wstring& path, std::wstring* err) {
     InvalidateCache();
-    std::string batch = "mkdir " + QuoteSftp(path);
+    std::string batch;
+    try {
+        batch = "mkdir " + QuoteSftp(path);
+    } catch (const std::exception& ex) {
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
+    }
     std::string out;
     int code = RunSftpBatch(batch, out, err);
     return code == 0;
@@ -1159,6 +1242,14 @@ bool RemoteSftpFileSystem::CreateEmptyFile(const std::wstring& path, std::wstrin
     ::close(fd);
 #endif
 
+    auto cleanupTemp = [&] {
+#if defined(_WIN32)
+        ::DeleteFileW(tempFull.c_str());
+#else
+        std::filesystem::remove(tempFullPath, ec);
+#endif
+    };
+
     std::wstring remoteDir = L".";
     std::wstring remoteName = path;
     const size_t lastSlash = path.find_last_of(L"/\\");
@@ -1168,31 +1259,94 @@ bool RemoteSftpFileSystem::CreateEmptyFile(const std::wstring& path, std::wstrin
         remoteName = path.substr(lastSlash + 1);
     }
 
-    std::string batch = "lcd " + QuoteSftp(tempDir) + "\n";
-    if (remoteDir != L".") batch += "cd " + QuoteSftp(remoteDir) + "\n";
-    batch += "put " + QuoteSftp(tempName) + " " + QuoteSftp(remoteName) + "\n";
+    std::string batch;
+    try {
+        batch = "lcd " + QuoteSftp(tempDir) + "\n";
+        if (remoteDir != L".") batch += "cd " + QuoteSftp(remoteDir) + "\n";
+        batch += "put " + QuoteSftp(tempName) + " " + QuoteSftp(remoteName) + "\n";
+    } catch (const std::exception& ex) {
+        cleanupTemp();
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
+    }
 
     std::string out;
     const int code = RunSftpBatch(batch, out, err);
-#if defined(_WIN32)
-    ::DeleteFileW(tempFull.c_str());
-#else
-    std::filesystem::remove(tempFullPath, ec);
-#endif
+    cleanupTemp();
     return code == 0;
 }
 
 bool RemoteSftpFileSystem::DeleteItem(const std::wstring& path, bool isDir, std::wstring* err) {
     InvalidateCache();
-    std::string batch = (isDir ? "rmdir " : "rm ") + QuoteSftp(path, !isDir);
+    if (isDir) return DeleteTree(path, err);
+    std::string batch;
+    try {
+        batch = "rm " + QuoteSftp(path, true);
+    } catch (const std::exception& ex) {
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
+    }
     std::string out;
     int code = RunSftpBatch(batch, out, err);
     return code == 0;
 }
 
+// sftp'de "rm -r" yok: agac once bastan sona listelenir, sonra dosyalar, en son da
+// bosalan klasorler (en derinden baslayarak) silinir. Sembolik baglar izlenmez, bag silinir.
+bool RemoteSftpFileSystem::DeleteTree(const std::wstring& path, std::wstring* err) {
+    std::wstring root = path;
+    while (root.size() > 1 && root.back() == L'/') root.pop_back();
+    if (root.empty() || root == L"/" || root == L"." || root == L"..") {
+        if (err) *err = TrText(L"This folder cannot be deleted.", L"Bu klasör silinemez.");
+        return false;
+    }
+    auto step = [&](size_t done, size_t total) {
+        if (!m_cancelled.load() && (!onDeleteStep || onDeleteStep(done, total))) return true;
+        if (err) *err = L"SFTP operation cancelled.";
+        return false;
+    };
+
+    std::vector<std::wstring> directories{ root }, files;
+    for (size_t i = 0; i < directories.size(); ++i) {
+        if (!step(0, 0)) return false;
+        std::vector<FileItem> items;
+        std::wstring actual;
+        if (!ReadDirectory(directories[i], items, actual, err)) return false;
+        for (const auto& item : items) {
+            if (item.name == L"..") continue;
+            auto child = directories[i] + L"/" + item.name;
+            (item.isDir && !item.isLink ? directories : files).push_back(std::move(child));
+        }
+    }
+
+    std::vector<std::string> commands;
+    commands.reserve(files.size() + directories.size());
+    try {
+        for (const auto& file : files) commands.push_back("rm " + QuoteSftp(file, true) + "\n");
+        for (auto dir = directories.rbegin(); dir != directories.rend(); ++dir) commands.push_back("rmdir " + QuoteSftp(*dir) + "\n");
+    } catch (const std::exception& ex) { // hicbir sey silinmeden once
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
+    }
+    constexpr size_t kBatch = 25;
+    for (size_t i = 0; i < commands.size(); i += kBatch) {
+        if (!step(i, commands.size())) return false;
+        std::string batch, out;
+        for (size_t j = i; j < std::min(i + kBatch, commands.size()); ++j) batch += commands[j];
+        if (RunSftpBatch(batch, out, err) != 0) return false;
+    }
+    return true;
+}
+
 bool RemoteSftpFileSystem::Rename(const std::wstring& oldPath, const std::wstring& newPath, std::wstring* err) {
     InvalidateCache();
-    std::string batch = "rename " + QuoteSftp(oldPath) + " " + QuoteSftp(newPath);
+    std::string batch;
+    try {
+        batch = "rename " + QuoteSftp(oldPath) + " " + QuoteSftp(newPath);
+    } catch (const std::exception& ex) {
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
+    }
     std::string out;
     int code = RunSftpBatch(batch, out, err);
     return code == 0;
@@ -1200,15 +1354,12 @@ bool RemoteSftpFileSystem::Rename(const std::wstring& oldPath, const std::wstrin
 
 bool RemoteSftpFileSystem::Download(const std::wstring& remoteFile, const std::wstring& localDest, bool isDir, std::wstring* err,
                                     std::function<void(int pct)> onProgress) {
-    std::wstring localDir = localDest;
+    std::wstring localDir;
     std::wstring localName;
-    size_t lastSep = localDest.find_last_of(L"\\/");
-    if (lastSep != std::wstring::npos) {
-        localDir = localDest.substr(0, lastSep);
-        localName = localDest.substr(lastSep + 1);
-    } else {
-        localDir = L".";
-        localName = localDest;
+    SplitLocalPath(localDest, localDir, localName);
+    if (localName.empty()) {
+        if (err) *err = L"Invalid local file path.";
+        return false;
     }
 
     std::wstring remoteDir = remoteFile;
@@ -1223,54 +1374,87 @@ bool RemoteSftpFileSystem::Download(const std::wstring& remoteFile, const std::w
         remoteName = remoteFile;
     }
 
+    // Dosya yan bir ada iner ve ancak tamamlaninca yerine gecer; yarim kalan indirme eldeki dosyayi bozmaz.
+    const std::wstring suffix = L"." + std::to_wstring(GetTickCount64()) + L".ftpart";
+    const bool staged = !isDir && WideToUtf8(localName).size() + suffix.size() <= 255;
+    const std::wstring received = staged ? localDest + suffix : localDest;
+    if (staged) localName += suffix;
+#if defined(_WIN32)
+    const std::filesystem::path receivedFile(received), target(localDest);
+#else
+    const std::filesystem::path receivedFile(WideToUtf8(received)), target(WideToUtf8(localDest));
+#endif
+    std::error_code ec;
+    auto discard = [&] {
+        for (int i = 0; staged && i < 5; ++i) { // iptal edilen sftp dosyayi birakana kadar kisa sure tutabilir
+            std::filesystem::remove(receivedFile, ec);
+            if (!ec) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return false;
+    };
+
     std::string batch;
-    batch += "lcd " + QuoteSftp(localDir) + "\n";
-    if (remoteDir != L".") {
-        batch += "cd " + QuoteSftp(remoteDir) + "\n";
-        batch += (isDir ? "get -r " : "get ") + QuoteSftp(remoteName, true) + " " + QuoteSftp(localName) + "\n";
-    } else {
-        batch += (isDir ? "get -r " : "get ") + QuoteSftp(remoteFile, true) + " " + QuoteSftp(localName) + "\n";
+    try {
+        batch += "lcd " + QuoteSftp(localDir) + "\n";
+        if (remoteDir != L".") {
+            batch += "cd " + QuoteSftp(remoteDir) + "\n";
+            batch += (isDir ? "get -r " : "get ") + QuoteSftp(remoteName, true) + " " + QuoteSftp(localName) + "\n";
+        } else {
+            batch += (isDir ? "get -r " : "get ") + QuoteSftp(remoteFile, true) + " " + QuoteSftp(localName) + "\n";
+        }
+    } catch (const std::exception& ex) {
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
     }
 
     std::string out;
     int code = RunSftpBatch(batch, out, err, onProgress);
 
     // An already-existing destination is not evidence of a successful download.
-    if (code != 0) return false;
-#if defined(_WIN32)
-    const DWORD attr = GetFileAttributesW(localDest.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || bool(attr & FILE_ATTRIBUTE_DIRECTORY) != isDir) {
-#else
-    std::error_code ec;
-    const std::filesystem::path dest(WideToUtf8(localDest));
-    if (!std::filesystem::exists(dest, ec) || std::filesystem::is_directory(dest, ec) != isDir) {
-#endif
+    if (code != 0) return discard();
+    // "get -r" on a symlink may also deliver a plain file.
+    if (!std::filesystem::exists(receivedFile, ec) || (!isDir && std::filesystem::is_directory(receivedFile, ec))) {
         if (err) *err = L"Download completed without the expected destination.";
-        return false;
+        return discard();
     }
-    return true;
+    if (!staged) return true;
+    std::filesystem::rename(receivedFile, target, ec); // var olan dosyanin yerine gecer
+    if (!ec) return true;
+    if (err) *err = TrText(L"The existing file could not be replaced. The download was kept as: ",
+                           L"Var olan dosyanın yerine yazılamadı. İndirilen dosya şu adla duruyor: ") + received;
+    return false;
 }
 
 bool RemoteSftpFileSystem::Upload(const std::wstring& localFile, const std::wstring& remoteDest, bool isDir, std::wstring* err,
                                   std::function<void(int pct)> onProgress) {
     InvalidateCache();
-    std::wstring localDir = localFile;
+    std::wstring localDir;
     std::wstring localName;
-    size_t lastSep = localFile.find_last_of(L"\\/");
-    if (lastSep != std::wstring::npos) {
-        localDir = localFile.substr(0, lastSep);
-        localName = localFile.substr(lastSep + 1);
-    } else {
-        localDir = L".";
-        localName = localFile;
+    SplitLocalPath(localFile, localDir, localName);
+    if (localName.empty()) {
+        if (err) *err = L"Invalid local file path.";
+        return false;
     }
 
     std::string batch;
-    batch += "lcd " + QuoteSftp(localDir) + "\n";
-    batch += "cd " + QuoteSftp(remoteDest) + "\n";
-    // Windows local globbing treats brackets literally; '\\[' becomes a path separator.
-    // '*' and '?' cannot occur in a Windows filename, unlike remote POSIX names.
-    batch += (isDir ? "put -r " : "put ") + QuoteSftp(localName) + "\n";
+    try {
+        batch += "lcd " + QuoteSftp(localDir) + "\n";
+        batch += "cd " + QuoteSftp(remoteDest) + "\n";
+        if (isDir) {
+            // OpenSSH sftp `put -r` calls realpath on the target dir before uploading;
+            // ensure the top-level directory exists (non-fatal if it already exists).
+            batch += "-mkdir " + QuoteSftp(localName) + "\n";
+            batch += "put -r " + QuoteSftp(localName) + "\n";
+        } else {
+            // Windows local globbing treats brackets literally; '\\[' becomes a path separator.
+            // '*' and '?' cannot occur in a Windows filename, unlike remote POSIX names.
+            batch += "put " + QuoteSftp(localName) + "\n";
+        }
+    } catch (const std::exception& ex) {
+        if (err) *err = Utf8ToWide(ex.what());
+        return false;
+    }
 
     std::string out;
     int code = RunSftpBatch(batch, out, err, onProgress);

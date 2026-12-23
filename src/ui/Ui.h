@@ -5,6 +5,7 @@
 // yeniden cizilir, tiklamalar cizim sirasinda hit-test edilir.
 //
 #include "render/Renderer.h"
+#include "database/SqlSyntax.h"
 
 #include "core/Platform.h"
 #include <string>
@@ -42,6 +43,14 @@ struct UiInput {
     std::vector<UiKey> keys;    // biriken WM_KEYDOWN
 };
 
+struct AreaOptions {
+    bool sql = false;                               // sozdizimi renklendirme
+    db::SqlFlavor flavor = db::SqlFlavor::Standard;
+    bool lineNumbers = false;
+    bool readOnly = false;                          // secim ve kopyalama calisir
+    bool wrap = false;                              // uzun satirlari kaydir (salt okunur alanlar)
+};
+
 class Ui {
 public:
     explicit Ui(Renderer& r) : m_r(r) {}
@@ -64,7 +73,7 @@ public:
                const std::wstring& placeholder = L"", bool password = false,
                float leftPad = 0.0f);
     bool TextArea(int id, const D2D1_RECT_F& r, std::wstring& text,
-                  const std::wstring& placeholder = L"", bool mono = true, bool sql = false);
+                  const std::wstring& placeholder = L"", bool mono = true, const AreaOptions& options = {});
     // Sayi / renk alanlari: odakliyken kalici bir tampon duzenlenir; deger
     // yalnizca metin gecerli ve aralikta ise yazilir. Enter sinirlayip bicimler,
     // odak kaybinda yarim metin atilir.
@@ -85,7 +94,11 @@ public:
     void SetFocus(int id);
     void SelectAll() { m_anchor = 0; m_caret = 1000000; }
     bool WantsKeyboard() const { return m_focus != 0; }
+    // Cok satirli alanin secimi; odak bir dugmeye gecse de son secim hatirlanir.
     std::wstring SelectedText(int id, const std::wstring& text) const;
+    size_t CaretAt(int id, const std::wstring& text) const;
+    void FocusArea(int id);                         // odagi eski imlec ve secimle geri verir
+    void MoveCaret(int position) { m_caret = m_anchor = position; }
     void ForgetArea(int id);
     void SetCaretVisible(bool v) { m_caretOn = v; }
 
@@ -110,10 +123,22 @@ private:
 
     int          m_editId = 0;  // NumField/HexColorField tamponunun sahibi
     std::wstring m_editBuf;
-    std::unordered_map<int, float> m_areaScrolls;
     struct EditSnapshot { std::wstring text;int caret,anchor; };
-    struct EditHistory { std::vector<EditSnapshot> undo,redo; std::wstring last; };
-    std::unordered_map<int, EditHistory> m_areaHistory;
+    struct AreaLine { size_t start, len; };
+    // Satir tablosu ve renklendirme yalniz metin degisince yeniden kurulur.
+    struct AreaState {
+        std::wstring text;                          // son gorulen icerik
+        std::vector<EditSnapshot> undo, redo;
+        std::vector<AreaLine> lines;
+        std::vector<db::Span> spans;
+        bool ready = false, sql = false;
+        db::SqlFlavor flavor = db::SqlFlavor::Standard;
+        size_t wrap = 0;
+        float scroll = 0.0f;
+        int caret = -1, anchor = -1;
+    };
+    static void LayoutArea(AreaState& area, const std::wstring& text, const AreaOptions& options, size_t wrap);
+    std::unordered_map<int, AreaState> m_areas;
 };
 
 } // namespace ft

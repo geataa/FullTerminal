@@ -220,6 +220,7 @@ bool Renderer::RecreateDevice() {
 
 void Renderer::Shutdown() {
     m_formats.clear();
+    m_textWidths.clear();
     for (auto& c : m_glyphCache) c.clear();
     for (auto& f : m_faces) f.Reset();
     for (auto& f : m_fallbackFormat) f.Reset();
@@ -254,6 +255,7 @@ void Renderer::SetDpi(UINT dpi) {
     m_dpi = dpi;
     m_brushes.clear();
     m_formats.clear();
+    m_textWidths.clear();
     if (m_dwrite) { CreateFonts(nullptr); ComputeMetrics(); }
 }
 
@@ -287,6 +289,7 @@ bool Renderer::SetFontFamily(const std::wstring& family) {
         return false;
     }
     m_formats.clear();
+    m_textWidths.clear();
     ComputeMetrics();
     return true;
 }
@@ -464,6 +467,7 @@ IDWriteTextFormat* Renderer::Format(float sizePx, bool semibold, bool mono) {
 }
 
 bool Renderer::Begin() {
+    if (m_drawing) return false;
     if (!m_faces[0]) return false; // Init tamamlanmadi ya da Shutdown edildi
     if (m_deviceLost || !m_target) {
         const ULONGLONG now = GetTickCount64();
@@ -570,6 +574,13 @@ void Renderer::Text(const std::wstring& s, const D2D1_RECT_F& r, uint32_t color,
 
 float Renderer::MeasureText(const std::wstring& s, float sizePx, bool semibold, bool mono) {
     if (s.empty()) return 0.0f;
+    constexpr size_t kCachedText = 512, kCachedWidths = 16384;
+    const uint64_t key = FormatKey(sizePx, semibold, mono);
+    const bool cached = s.size() <= kCachedText;
+    if (cached) {
+        const auto found = m_textWidths.find(TextRef{ key, s });
+        if (found != m_textWidths.end()) return found->second;
+    }
     IDWriteTextFormat* f = Format(sizePx, semibold, mono);
     if (!f) return 0.0f;
     ComPtr<IDWriteTextLayout> layout;
@@ -577,6 +588,10 @@ float Renderer::MeasureText(const std::wstring& s, float sizePx, bool semibold, 
         return 0.0f;
     DWRITE_TEXT_METRICS tm{};
     layout->GetMetrics(&tm);
+    if (cached) {
+        if (m_textWidths.size() >= kCachedWidths) m_textWidths.clear();
+        m_textWidths.emplace(TextKey{ key, s }, tm.widthIncludingTrailingWhitespace);
+    }
     return tm.widthIncludingTrailingWhitespace;
 }
 

@@ -48,6 +48,7 @@ using SQLCHAR      = unsigned char;
 #define SQL_INVALID_HANDLE         (-2)
 #define SQL_SUCCEEDED(rc)          (((rc) & (~1)) == 0)
 #define SQL_NULL_DATA              (-1)
+#define SQL_NO_TOTAL (-4)
 #define SQL_NTS                    (-3)
 #define SQL_HANDLE_ENV             1
 #define SQL_HANDLE_DBC             2

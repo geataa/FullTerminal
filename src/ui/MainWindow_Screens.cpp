@@ -438,12 +438,13 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
         
         auto tf = sftp->CurrentTransfer();
         const bool isUp = (tf.kind == TransferKind::Upload);
+        const bool isDelete = (tf.kind == TransferKind::Delete);
         const bool inProg = (tf.status == TransferStatus::InProgress);
 
         uint32_t bgCol = theme::Elevated;
         uint32_t borderCol = theme::Ac();
         uint32_t textCol = theme::TextHi;
-        uint32_t badgeCol = isUp ? theme::AcHi() : 0x50fa7b;
+        uint32_t badgeCol = isDelete ? theme::Amber : isUp ? theme::AcHi() : 0x50fa7b;
 
         if (tf.status == TransferStatus::Failed) {
             borderCol = 0xff5555;
@@ -457,7 +458,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
         m_r.StrokeRound(banR, 6 * s, borderCol, 1.2f);
 
         // Rozet / Badge: [ 📤 YÜKLEME ] veya [ 📤 YÜKLEME (1/3) ]
-        std::wstring badgeText = isUp ? Tr(Msg::SftpUploadBadge) : Tr(Msg::SftpDownloadBadge);
+        std::wstring badgeText = isDelete ? TrText(L"🗑 DELETE", L"🗑 SİLME") : isUp ? Tr(Msg::SftpUploadBadge) : Tr(Msg::SftpDownloadBadge);
         if (tf.totalFiles > 1) {
             badgeText += L" (" + std::to_wstring(tf.fileIndex) + L"/" + std::to_wstring(tf.totalFiles) + L")";
         }
@@ -541,6 +542,16 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
     const D2D1_RECT_F leftA = D2D1::RectF(a.left, topY, mid - 1, a.bottom - std::floor(26 * s));
     const D2D1_RECT_F rightA = D2D1::RectF(mid + 1, topY, a.right, a.bottom - std::floor(26 * s));
     m_r.Line(mid, topY, mid, a.bottom - std::floor(26 * s), theme::Border, 1.0f);
+
+    auto followSelection = [&](const std::vector<FileItem>& items, const std::wstring& name, bool remotePanel,
+                               float rowH, float viewH, float& scroll) {
+        m_sftpPageRows = std::max(1, (int)(viewH / rowH));
+        if (!m_sftpFollowSelection || m_sftpFocusRemote != remotePanel) return;
+        const auto it = std::find_if(items.begin(), items.end(), [&](const FileItem& f) { return f.name == name; });
+        if (it == items.end()) return;
+        const float top = (float)(it - items.begin()) * rowH;
+        scroll = std::min(top, std::max(scroll, top + rowH - viewH));
+    };
 
     auto drawSortHeader = [&](const D2D1_RECT_F& cellR, const wchar_t* label,
                               SftpSortField field, bool remotePanel, float leftPad = 0.0f) {
@@ -668,8 +679,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
 
         if (m_ui.Button(9010, D2D1::RectF(actX, y, actX + upW, y + actH),
                         upAction.c_str(), true, false, canUpload && !sftp->Busy())) {
-            std::wstring err;
-            if (!sftp->UploadSelected(m_sftpSelLocal, &err)) Toast(err);
+            m_sftpRequest = { SftpAction::Upload, sftp, false, m_sftpSelLocal };
         }
         actX += upW + std::floor(6 * s);
 
@@ -695,9 +705,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
 
         if (m_ui.Button(9005, D2D1::RectF(actX, y, std::min(leftA.right - pad, actX + dlW), y + actH),
                         delLocalAction.c_str(), false, true, !m_sftpSelLocal.empty() && m_sftpSelLocal != L"..")) {
-            std::wstring err;
-            if (!sftp->DeleteLocalItem(m_sftpSelLocal, false, &err)) Toast(err);
-            m_sftpSelLocal.clear();
+            m_sftpRequest = { SftpAction::Delete, sftp, false, m_sftpSelLocal };
         }
         y += actH + std::floor(8 * s);
 
@@ -723,12 +731,13 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
         y += rowH;
 
         // Scroll edilebilir liste
-        const auto items = sftp->GetFilteredLocal(m_sftpLocalFilter);
+        const auto& items = sftp->GetFilteredLocal(m_sftpLocalFilter);
         const float listTop = y;
         const float listBottom = leftA.bottom - std::floor(10 * s);
         const float viewH = std::max(1.0f, listBottom - listTop);
         const float totalH = items.size() * rowH;
         const float maxScroll = std::max(0.0f, totalH - viewH);
+        followSelection(items, m_sftpSelLocal, false, rowH, viewH, m_sftpLocalScroll);
         m_sftpLocalScroll = std::clamp(m_sftpLocalScroll, 0.0f, maxScroll);
 
         const D2D1_RECT_F listClip = D2D1::RectF(leftA.left + pad, listTop, leftA.right - pad, listBottom);
@@ -736,7 +745,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
         m_r.Stroke(listClip, theme::Border);
         m_r.PushClip(listClip);
 
-        for (size_t i = 0; i < items.size(); ++i) {
+        for (size_t i = (size_t)(m_sftpLocalScroll / rowH); i < items.size(); ++i) {
             float rowY = listTop - m_sftpLocalScroll + i * rowH;
             if (rowY + rowH < listTop) continue;
             if (rowY > listBottom) break;
@@ -772,7 +781,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
             const D2D1_RECT_F ic = D2D1::RectF(r.left + 6 * s, r.top + 5 * s, r.left + 22 * s, r.bottom - 5 * s);
             DrawIcon(item.isDir ? Icon::Folder : Icon::Terminal, ic, item.isDir ? theme::Amber : theme::TextDim);
 
-            m_r.Text(Trunc(item.name, 32), D2D1::RectF(r.left + 28 * s, r.top, r.left + colNameW, r.bottom),
+            m_r.Text(ElideTail(m_r, item.name, colNameW - 34 * s, 11.5f * s), D2D1::RectF(r.left + 28 * s, r.top, r.left + colNameW, r.bottom),
                      item.isDir ? theme::TextHi : theme::Text, 11.5f * s);
             m_r.Text(item.modified, D2D1::RectF(r.left + colNameW, r.top, r.left + colNameW + colDateW, r.bottom),
                      theme::TextDim, 10.5f * s);
@@ -1029,8 +1038,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
 
             if (m_ui.Button(9411, D2D1::RectF(rActX, y, rActX + dlBtnW, y + abtnH),
                             dlAction.c_str(), true, false, canDownload && !sftp->Busy())) {
-                std::wstring err;
-                if (!sftp->DownloadSelected(m_sftpSelRemote, &err)) Toast(err);
+                m_sftpRequest = { SftpAction::Download, sftp, true, m_sftpSelRemote };
             }
             rActX += dlBtnW + std::floor(6 * s);
 
@@ -1058,9 +1066,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
 
             if (m_ui.Button(9412, D2D1::RectF(rActX, y, std::min(rightA.right - pad, rActX + rDelW), y + abtnH),
                             delRemoteAction.c_str(), false, true, !m_sftpSelRemote.empty() && m_sftpSelRemote != L".." && !sftp->Busy())) {
-                std::wstring err;
-                if (!sftp->DeleteRemoteItem(m_sftpSelRemote, false, &err)) Toast(err);
-                m_sftpSelRemote.clear();
+                m_sftpRequest = { SftpAction::Delete, sftp, true, m_sftpSelRemote };
             }
             rActX += rDelW + std::floor(6 * s);
 
@@ -1071,7 +1077,8 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
             if (extUpRight > extUpLeft + std::floor(48 * s)) {
                 if (m_ui.Button(9414, D2D1::RectF(extUpLeft, y, extUpRight, y + abtnH),
                                 extUpBtn.c_str(), false, false, !sftp->Busy())) {
-                    PickAndUploadExternalFiles(sftp);
+                    m_sftpPickUploadPending = sftp;
+                    m_in.clicked = false;
                 }
             }
             y += abtnH + std::floor(8 * s);
@@ -1098,12 +1105,13 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
             y += rowH;
 
             // Scroll edilebilir liste (Uzak)
-            const auto items = sftp->GetFilteredRemote(m_sftpRemoteFilter);
+            const auto& items = sftp->GetFilteredRemote(m_sftpRemoteFilter);
             const float listTop = y;
             const float listBottom = rightA.bottom - std::floor(10 * s);
             const float viewH = std::max(1.0f, listBottom - listTop);
             const float totalH = items.size() * rowH;
             const float maxScroll = std::max(0.0f, totalH - viewH);
+            followSelection(items, m_sftpSelRemote, true, rowH, viewH, m_sftpRemoteScroll);
             m_sftpRemoteScroll = std::clamp(m_sftpRemoteScroll, 0.0f, maxScroll);
 
             const D2D1_RECT_F listClip = D2D1::RectF(rightA.left + pad, listTop, rightA.right - pad, listBottom);
@@ -1111,7 +1119,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
             m_r.Stroke(listClip, theme::Border);
             m_r.PushClip(listClip);
 
-            for (size_t i = 0; i < items.size(); ++i) {
+            for (size_t i = (size_t)(m_sftpRemoteScroll / rowH); i < items.size(); ++i) {
                 float rowY = listTop - m_sftpRemoteScroll + i * rowH;
                 if (rowY + rowH < listTop) continue;
                 if (rowY > listBottom) break;
@@ -1130,21 +1138,15 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
                     m_sftpFocusRemote = true;
                     m_sftpSelRemote = item.name;
                     if (isDbl) {
-                        if (item.isDir) {
-                            if (item.name == L"..") sftp->RemoteNavigateUp();
-                            else sftp->RemoteNavigateDown(item.name);
+                        OpenRemoteEntry(sftp, item);
                         m_in.clicked = m_in.dblClick = false; m_dirty = true;
-                            m_sftpRemoteScroll = 0.0f;
-                        } else {
-                            OpenRemoteFile(item.name);
-                        }
                     }
                 }
 
                 const D2D1_RECT_F ic = D2D1::RectF(r.left + 6 * s, r.top + 5 * s, r.left + 22 * s, r.bottom - 5 * s);
                 DrawIcon(item.isDir ? Icon::Folder : Icon::Terminal, ic, item.isDir ? theme::Amber : theme::TextDim);
 
-                m_r.Text(Trunc(item.name, 32), D2D1::RectF(r.left + 28 * s, r.top, r.left + colNameW, r.bottom),
+                m_r.Text(ElideTail(m_r, item.name, colNameW - 34 * s, 11.5f * s), D2D1::RectF(r.left + 28 * s, r.top, r.left + colNameW, r.bottom),
                          item.isDir ? theme::TextHi : theme::Text, 11.5f * s);
                 m_r.Text(item.modified, D2D1::RectF(r.left + colNameW, r.top, r.left + colNameW + colDateW, r.bottom),
                          theme::TextDim, 10.5f * s);
@@ -1179,6 +1181,7 @@ void MainWindow::DrawSftpScreen(const D2D1_RECT_F& a, SftpController* ctrl) {
              D2D1::RectF(stBar.left + std::floor(14 * s), stBar.top, stBar.right - std::floor(14 * s), stBar.bottom),
              theme::AcHi(), 11.0f * s, Renderer::Align::Left);
 
+    m_sftpFollowSelection = false;
     underSftpModal.reset();
 
     // Yeni Klasör Oluşturma Modal Dialogu

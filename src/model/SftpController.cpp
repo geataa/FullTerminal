@@ -8,6 +8,7 @@
 #endif
 #include <filesystem>
 #include <algorithm>
+#include <utility>
 
 namespace ft {
 namespace {
@@ -31,6 +32,19 @@ void AddParent(std::vector<FileItem>& items, const std::wstring& path) {
         FileItem item; item.name = L".."; item.path = Parent(path); item.isDir = true; item.kind = L"folder";
         items.insert(items.begin(), item);
     }
+}
+struct ProgressThrottle {
+    ULONGLONG lastNotify = 0;
+    int lastPct = -1;
+};
+std::wstring BaseName(std::wstring path) {
+    while (path.size() > 1 && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
+#if defined(_WIN32)
+    const size_t slash = path.find_last_of(L"\\/");
+#else
+    const size_t slash = path.rfind(L'/'); // '\\' Linux'ta gecerli bir ad karakteridir
+#endif
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 }
 
@@ -100,7 +114,7 @@ void SftpController::SetLocalPath(const std::wstring& path) {
     if (!count || count >= 32768) { SetStatusMessage(L"Invalid local directory."); return; }
     std::wstring error; auto items = m_localFs.List(absolute, &error);
     if (!error.empty()) { SetStatusMessage(error); return; }
-    m_localPath = absolute; m_localItems = std::move(items);
+    m_localPath = absolute; m_localItems = std::move(items); ++m_localRevision;
     SetStatusMessage(TrText(L"Local directory refreshed.", L"Yerel dizin yenilendi."));
 }
 void SftpController::RefreshLocal() { SetLocalPath(m_localPath); }
@@ -125,11 +139,12 @@ void SftpController::ConnectRemote(const Host& host, const std::wstring& initial
 }
 void SftpController::DisconnectRemote() {
     ++m_generation;
+    m_transferCancelled.store(true);
     if (m_remoteFs) m_remoteFs->Cancel();
     m_remoteFs.reset(); m_pendingPath.reset(); m_pendingHost.reset(); m_pendingInitialPath.clear();
     m_remoteState = SftpConnectionState::Disconnected;
     { std::lock_guard lock(m_transferMtx); m_showTransferBanner = false; }
-    m_remotePath = L"/"; m_remoteItems.clear(); m_remoteError.clear();
+    m_remotePath = L"/"; m_remoteItems.clear(); ++m_remoteRevision; m_remoteError.clear(); m_statusAfterLoad.clear();
     SetStatusMessage(TrText(L"SFTP disconnected.", L"SFTP bağlantısı kesildi."));
 }
 void SftpController::LoadRemote(const std::wstring& path, bool connecting) {
@@ -151,21 +166,50 @@ void SftpController::LoadRemote(const std::wstring& path, bool connecting) {
             if (generation != m_generation) return;
             if (!error.empty()) {
                 if (connecting) { m_remoteState = SftpConnectionState::Failed; m_remoteError = error; }
+                m_statusAfterLoad.clear();
                 SetStatusMessage(error); // leave the previously displayed path/list intact
                 return;
             }
-            m_remotePath = actual.empty() ? L"/" : actual;
-            AddParent(items, m_remotePath);
-            m_remoteItems = std::move(items);
-            m_remoteState = SftpConnectionState::Connected;
-            m_remoteError.clear();
-            SetStatusMessage(TrText(L"Remote directory refreshed.", L"Uzak dizin yenilendi."));
+            ShowRemote(actual, std::move(items));
         };
     });
 }
-void SftpController::RefreshRemote() {
+void SftpController::ShowRemote(const std::wstring& path, std::vector<FileItem> items) {
+    m_remotePath = path.empty() ? L"/" : path;
+    AddParent(items, m_remotePath);
+    m_remoteItems = std::move(items);
+    ++m_remoteRevision;
+    m_remoteState = SftpConnectionState::Connected;
+    m_remoteError.clear();
+    const auto status = std::exchange(m_statusAfterLoad, {});
+    SetStatusMessage(status.empty() ? TrText(L"Remote directory refreshed.", L"Uzak dizin yenilendi.") : status);
+}
+void SftpController::RefreshRemote(const std::wstring& status) {
     if (m_remoteFs) m_remoteFs->InvalidateCache();
+    m_statusAfterLoad = status;
     LoadRemote(m_remotePath);
+}
+bool SftpController::OpenRemoteLink(const std::wstring& name, const std::wstring& destination, std::wstring* err) {
+    if (!CanModify(err) || !ValidName(name)) return false;
+    const auto path = Join(m_remotePath, name, L'/');
+    const auto fs = m_remoteFs;
+    const auto generation = m_generation;
+    SetStatusMessage(TrText(L"Loading directory...", L"Klasör yükleniyor..."));
+    StartWork([this, fs, generation, path, name, destination] {
+        std::wstring error;
+        auto items = fs->List(path, &error);
+        auto actual = fs->CurrentPath();
+        return [this, generation, name, destination, error, actual, items = std::move(items)]() mutable {
+            if (generation != m_generation) return;
+            if (error.empty()) { ShowRemote(actual, std::move(items)); return; }
+            if (StrStrIW(error.c_str(), L"not a directory")) {
+                error.clear();
+                if (PreviewFile(name, destination, &error)) return;
+            }
+            SetStatusMessage(error);
+        };
+    });
+    return true;
 }
 void SftpController::SetRemotePath(const std::wstring& path) { LoadRemote(path.empty() ? L"/" : path); }
 void SftpController::RemoteNavigateUp() { if (m_remotePath != L"/") LoadRemote(Parent(m_remotePath)); }
@@ -197,8 +241,56 @@ bool SftpController::MutateRemote(const std::function<bool(RemoteSftpFileSystem&
 bool SftpController::DeleteRemoteItem(const std::wstring& name, bool, std::wstring* err) {
     auto item = std::find_if(m_remoteItems.begin(), m_remoteItems.end(), [&](const auto& f) { return f.name == name; });
     if (!ValidName(name) || item == m_remoteItems.end()) { if (err) *err = L"Invalid selection."; return false; }
-    auto path = Join(m_remotePath, name, L'/'); bool directory = item->isDir && !item->isLink;
-    return MutateRemote([path, directory](auto& fs, auto* error) { return fs.DeleteItem(path, directory, error); }, err);
+    const auto path = Join(m_remotePath, name, L'/');
+    if (!item->isDir || item->isLink) // bagin kendisi silinir, gosterdigi yer degil
+        return MutateRemote([path](auto& fs, auto* error) { return fs.DeleteItem(path, false, error); }, err);
+
+    if (!CanModify(err)) return false;
+    const std::wstring initMsg = TrText(L"Deleting...", L"Siliniyor...");
+    {
+        std::lock_guard lock(m_transferMtx);
+        m_currentTransfer = {};
+        m_currentTransfer.kind = TransferKind::Delete;
+        m_currentTransfer.fileName = name;
+        m_currentTransfer.remotePath = path;
+        m_currentTransfer.startTime = GetTickCount64();
+        m_currentTransfer.statusText = initMsg;
+        m_showTransferBanner = true;
+    }
+    SetStatusMessage(initMsg + L" " + name);
+    m_transferCancelled.store(false);
+    auto fs = m_remoteFs; auto generation = m_generation;
+    StartWork([this, fs, generation, path] {
+        std::wstring error;
+        fs->onDeleteStep = [this](size_t done, size_t total) {
+            if (m_transferCancelled.load()) return false;
+            {
+                std::lock_guard lock(m_transferMtx);
+                m_currentTransfer.progressPercent = total ? (int)(done * 100 / total) : 0;
+                if (total) m_currentTransfer.speedText = std::to_wstring(done) + L" / " + std::to_wstring(total);
+            }
+            NotifyStateChanged();
+            return true;
+        };
+        const bool ok = fs->DeleteItem(path, true, &error);
+        fs->onDeleteStep = nullptr;
+        if (!ok && m_transferCancelled.load())
+            error = TrText(L"Deletion stopped. Items removed so far cannot be restored.", L"Silme durduruldu. O ana kadar silinenler geri gelmez.");
+        return [this, generation, ok, error] {
+            if (generation != m_generation) return;
+            const std::wstring message = ok ? std::wstring(TrText(L"Folder deleted.", L"Klasör silindi.")) : error;
+            {
+                std::lock_guard lock(m_transferMtx);
+                m_currentTransfer.status = ok ? TransferStatus::Completed : TransferStatus::Failed;
+                m_currentTransfer.finishTime = GetTickCount64();
+                if (ok) m_currentTransfer.progressPercent = 100;
+                m_currentTransfer.speedText.clear();
+                m_currentTransfer.statusText = message;
+            }
+            RefreshRemote(message); // yarida kalsa da listenin bir kismi degismis olabilir
+        };
+    });
+    return true;
 }
 bool SftpController::CreateRemoteFolder(const std::wstring& name, std::wstring* err) {
     if (!ValidName(name)) { if (err) *err = L"Invalid folder name."; return false; }
@@ -224,8 +316,11 @@ bool SftpController::RenameRemoteItem(const std::wstring& oldName, const std::ws
 bool SftpController::DeleteLocalItem(const std::wstring& name, bool, std::wstring* err) {
     auto item = std::find_if(m_localItems.begin(), m_localItems.end(), [&](const auto& f) { return f.name == name; });
     if (!ValidName(name) || item == m_localItems.end()) { if (err) *err = L"Invalid selection."; return false; }
-    bool ok = m_localFs.DeleteItem(Join(m_localPath, name, kLocalSep), item->isDir, err);
-    if (ok) RefreshLocal(); return ok;
+    std::wstring error;
+    const bool ok = m_localFs.DeleteItem(Join(m_localPath, name, kLocalSep), item->isDir, &error);
+    RefreshLocal(); // klasorun bir kismi silinmis olabilir
+    if (!ok) { SetStatusMessage(error); if (err) *err = error; }
+    return ok;
 }
 bool SftpController::CreateLocalFolder(const std::wstring& name, std::wstring* err) {
     if (!ValidName(name)) { if (err) *err = L"Invalid folder name."; return false; }
@@ -269,11 +364,12 @@ bool SftpController::Transfer(const std::wstring& name, bool upload, std::wstrin
         m_showTransferBanner = true;
     }
     SetStatusMessage(initMsg + L" " + name);
+    m_transferCancelled.store(false);
     StartWork([this, fs, generation, upload, local, remote, isDir] {
         std::wstring error;
-        ULONGLONG lastNotify = 0;
-        int lastPct = -1;
-        auto progress = [this, fs, &lastNotify, &lastPct](int pct) {
+        auto throttle = std::make_shared<ProgressThrottle>();
+        auto progress = [this, fs, throttle](int pct) {
+            if (m_transferCancelled.load() || fs->Cancelled()) return;
             const int clamped = std::clamp(pct, 0, 100);
             const ULONGLONG now = GetTickCount64();
             bool shouldNotify = false;
@@ -281,15 +377,18 @@ bool SftpController::Transfer(const std::wstring& name, bool upload, std::wstrin
                 std::lock_guard lock(m_transferMtx);
                 m_currentTransfer.progressPercent = clamped;
                 m_currentTransfer.speedText = fs->LastProgressDetail();
-                if (clamped != lastPct && (clamped == 100 || now - lastNotify >= 35)) {
-                    lastPct = clamped;
-                    lastNotify = now;
+                if (clamped != throttle->lastPct && (clamped == 100 || now - throttle->lastNotify >= 35)) {
+                    throttle->lastPct = clamped;
+                    throttle->lastNotify = now;
                     shouldNotify = true;
                 }
             }
             if (shouldNotify) NotifyStateChanged();
         };
         bool ok = upload ? fs->Upload(local, remote, isDir, &error, progress) : fs->Download(remote, local, isDir, &error, progress);
+        if (!ok && m_transferCancelled.load()) {
+            error = TrText(L"Transfer cancelled.", L"Aktarım iptal edildi.");
+        }
         return [this, generation, upload, ok, error] {
             if (generation != m_generation) return;
             const std::wstring doneMsg = TrText(L"Transfer complete.", L"Aktarım tamamlandı.");
@@ -301,8 +400,9 @@ bool SftpController::Transfer(const std::wstring& name, bool upload, std::wstrin
                 m_currentTransfer.statusText = ok ? doneMsg : error;
                 if (ok) m_currentTransfer.speedText.clear();
             }
-            SetStatusMessage(ok ? doneMsg : error);
-            if (ok) { if (upload) RefreshRemote(); else RefreshLocal(); }
+            const auto& message = ok ? doneMsg : error;
+            if (upload) RefreshRemote(message); // basarisiz yukleme de sunucuda yarim dosya birakabilir
+            else { RefreshLocal(); SetStatusMessage(message); }
         };
     });
     return true;
@@ -317,14 +417,7 @@ bool SftpController::UploadFiles(const std::vector<std::wstring>& paths, std::ws
     if (!CanModify(err)) return false;
     auto fs = m_remoteFs; auto generation = m_generation; auto destination = m_remotePath;
 
-    auto baseNameOf = [](const std::wstring& p) -> std::wstring {
-        std::wstring clean = p;
-        while (clean.size() > 1 && (clean.back() == L'\\' || clean.back() == L'/')) clean.pop_back();
-        size_t pos = clean.find_last_of(L"\\/");
-        return (pos == std::wstring::npos) ? clean : clean.substr(pos + 1);
-    };
-
-    const std::wstring firstName = baseNameOf(paths.front());
+    const std::wstring firstName = BaseName(paths.front());
     const int totalCount = (int)paths.size();
     const std::wstring initMsg = TrText(L"Uploading to server...", L"Sunucuya yükleniyor...");
     {
@@ -343,12 +436,17 @@ bool SftpController::UploadFiles(const std::vector<std::wstring>& paths, std::ws
         m_showTransferBanner = true;
     }
     SetStatusMessage(initMsg + L" " + firstName);
+    m_transferCancelled.store(false);
 
-    StartWork([this, fs, generation, destination, paths, baseNameOf, totalCount] {
+    StartWork([this, fs, generation, destination, paths, totalCount] {
         std::wstring error;
         for (size_t idx = 0; idx < paths.size(); ++idx) {
+            if (m_transferCancelled.load() || fs->Cancelled()) {
+                error = TrText(L"Transfer cancelled.", L"Aktarım iptal edildi.");
+                break;
+            }
             const auto& path = paths[idx];
-            const std::wstring fname = baseNameOf(path);
+            const std::wstring fname = BaseName(path);
             {
                 std::lock_guard lock(m_transferMtx);
                 m_currentTransfer.fileName = fname;
@@ -366,9 +464,9 @@ bool SftpController::UploadFiles(const std::vector<std::wstring>& paths, std::ws
                 error = TrText(L"Local file is no longer available: ", L"Yerel dosyaya ulaşılamıyor: ") + fname;
                 break;
             }
-            ULONGLONG lastNotify = 0;
-            int lastPct = -1;
-            auto progress = [this, fs, idx, totalCount, &lastNotify, &lastPct](int filePct) {
+            auto throttle = std::make_shared<ProgressThrottle>();
+            auto progress = [this, fs, idx, totalCount, throttle](int filePct) {
+                if (m_transferCancelled.load() || fs->Cancelled()) return;
                 const int clampedFile = std::clamp(filePct, 0, 100);
                 const int overallPct = std::clamp((int)((idx * 100 + clampedFile) / std::max(1, totalCount)), 0, 100);
                 const ULONGLONG now = GetTickCount64();
@@ -377,9 +475,9 @@ bool SftpController::UploadFiles(const std::vector<std::wstring>& paths, std::ws
                     std::lock_guard lock(m_transferMtx);
                     m_currentTransfer.progressPercent = overallPct;
                     m_currentTransfer.speedText = fs->LastProgressDetail();
-                    if (overallPct != lastPct && (clampedFile == 100 || now - lastNotify >= 35)) {
-                        lastPct = overallPct;
-                        lastNotify = now;
+                    if (overallPct != throttle->lastPct && (clampedFile == 100 || now - throttle->lastNotify >= 35)) {
+                        throttle->lastPct = overallPct;
+                        throttle->lastNotify = now;
                         shouldNotify = true;
                     }
                 }
@@ -387,7 +485,11 @@ bool SftpController::UploadFiles(const std::vector<std::wstring>& paths, std::ws
             };
 
             if (!fs->Upload(path, destination, bool(attr & FILE_ATTRIBUTE_DIRECTORY), &error, progress)) {
-                if (error.empty()) error = TrText(L"Upload failed.", L"Yükleme başarısız oldu.");
+                if (m_transferCancelled.load()) {
+                    error = TrText(L"Transfer cancelled.", L"Aktarım iptal edildi.");
+                } else if (error.empty()) {
+                    error = TrText(L"Upload failed.", L"Yükleme başarısız oldu.");
+                }
                 break;
             }
         }
@@ -407,11 +509,22 @@ bool SftpController::UploadFiles(const std::vector<std::wstring>& paths, std::ws
                 }
                 m_currentTransfer.statusText = ok ? doneMsg : error;
             }
-            SetStatusMessage(ok ? doneMsg : error);
-            if (ok) RefreshRemote();
+            RefreshRemote(ok ? doneMsg : error); // iptal/hata oncesi yuklenenler de gorunsun
         };
     });
     return true;
+}
+std::vector<std::wstring> SftpController::ExistingRemote(const std::vector<std::wstring>& localPaths) const {
+    std::vector<std::wstring> existing;
+    for (const auto& path : localPaths) {
+        const auto name = BaseName(path);
+        if (std::any_of(m_remoteItems.begin(), m_remoteItems.end(), [&](const auto& f) { return f.name == name; }))
+            existing.push_back(name);
+    }
+    return existing;
+}
+bool SftpController::ExistsLocally(const std::wstring& name) const {
+    return ValidName(name) && GetFileAttributesW(Join(m_localPath, name, kLocalSep).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 bool SftpController::PreviewFile(const std::wstring& name, const std::wstring& destination, std::wstring* err) {
     if (!CanModify(err) || !ValidName(name)) return false;
@@ -432,11 +545,12 @@ bool SftpController::PreviewFile(const std::wstring& name, const std::wstring& d
         m_showTransferBanner = true;
     }
     SetStatusMessage(initMsg + L" " + name);
+    m_transferCancelled.store(false);
     StartWork([this, fs, generation, source, destination] {
         std::wstring error;
-        ULONGLONG lastNotify = 0;
-        int lastPct = -1;
-        auto progress = [this, fs, &lastNotify, &lastPct](int pct) {
+        auto throttle = std::make_shared<ProgressThrottle>();
+        auto progress = [this, fs, throttle](int pct) {
+            if (m_transferCancelled.load() || fs->Cancelled()) return;
             const int clamped = std::clamp(pct, 0, 100);
             const ULONGLONG now = GetTickCount64();
             bool shouldNotify = false;
@@ -444,15 +558,18 @@ bool SftpController::PreviewFile(const std::wstring& name, const std::wstring& d
                 std::lock_guard lock(m_transferMtx);
                 m_currentTransfer.progressPercent = clamped;
                 m_currentTransfer.speedText = fs->LastProgressDetail();
-                if (clamped != lastPct && (clamped == 100 || now - lastNotify >= 35)) {
-                    lastPct = clamped;
-                    lastNotify = now;
+                if (clamped != throttle->lastPct && (clamped == 100 || now - throttle->lastNotify >= 35)) {
+                    throttle->lastPct = clamped;
+                    throttle->lastNotify = now;
                     shouldNotify = true;
                 }
             }
             if (shouldNotify) NotifyStateChanged();
         };
         bool ok = fs->Download(source, destination, false, &error, progress);
+        if (!ok && m_transferCancelled.load()) {
+            error = TrText(L"Transfer cancelled.", L"Aktarım iptal edildi.");
+        }
         return [this, generation, destination, ok, error] {
             if (generation != m_generation) return;
             const std::wstring doneMsg = TrText(L"Preview ready.", L"Dosya açıldı.");
@@ -480,6 +597,7 @@ bool SftpController::HasTransferBanner() const {
 TransferInfo SftpController::CurrentTransfer() const { std::lock_guard lock(m_transferMtx); return m_currentTransfer; }
 void SftpController::DismissTransferBanner() { { std::lock_guard lock(m_transferMtx); m_showTransferBanner = false; } NotifyStateChanged(); }
 void SftpController::CancelActiveTransfer() {
+    m_transferCancelled.store(true);
     if (m_remoteFs) m_remoteFs->CancelOperation();
     {
         std::lock_guard lock(m_transferMtx);
@@ -492,16 +610,20 @@ void SftpController::CancelActiveTransfer() {
     }
     NotifyStateChanged();
 }
-std::vector<FileItem> SftpController::GetFilteredLocal(const std::wstring& filter) const {
-    std::vector<FileItem> result;
-    for (const auto& item : m_localItems) if (item.name == L".." || filter.empty() || StrStrIW(item.name.c_str(), filter.c_str())) result.push_back(item);
-    SortFileItems(result, m_localSortField, m_localSortAsc, false);
-    return result;
+const std::vector<FileItem>& SftpController::Filtered(ListView& view, const std::vector<FileItem>& source, uint64_t revision,
+                                                      const std::wstring& filter, SftpSortField field, bool ascending, bool remote) {
+    if (view.revision == revision && view.filter == filter && view.field == field && view.ascending == ascending) return view.items;
+    view.items.clear();
+    for (const auto& item : source)
+        if (item.name == L".." || filter.empty() || StrStrIW(item.name.c_str(), filter.c_str())) view.items.push_back(item);
+    SortFileItems(view.items, field, ascending, remote);
+    view.revision = revision; view.filter = filter; view.field = field; view.ascending = ascending;
+    return view.items;
 }
-std::vector<FileItem> SftpController::GetFilteredRemote(const std::wstring& filter) const {
-    std::vector<FileItem> result;
-    for (const auto& item : m_remoteItems) if (item.name == L".." || filter.empty() || StrStrIW(item.name.c_str(), filter.c_str())) result.push_back(item);
-    SortFileItems(result, m_remoteSortField, m_remoteSortAsc, true);
-    return result;
+const std::vector<FileItem>& SftpController::GetFilteredLocal(const std::wstring& filter) const {
+    return Filtered(m_localView, m_localItems, m_localRevision, filter, m_localSortField, m_localSortAsc, false);
+}
+const std::vector<FileItem>& SftpController::GetFilteredRemote(const std::wstring& filter) const {
+    return Filtered(m_remoteView, m_remoteItems, m_remoteRevision, filter, m_remoteSortField, m_remoteSortAsc, true);
 }
 } // namespace ft

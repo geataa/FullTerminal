@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 if(WIN32)
-    project(FullTerminal VERSION 1.4.1 LANGUAGES C CXX RC)
+    project(FullTerminal VERSION 1.4.2 LANGUAGES C CXX RC)
 else()
-    project(FullTerminal VERSION 1.4.1 LANGUAGES C CXX)
+    project(FullTerminal VERSION 1.4.2 LANGUAGES C CXX)
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -206,7 +206,14 @@ if(BUILD_TESTING)
         set_target_properties(test_${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${test_dir}")
         add_test(NAME ${name} COMMAND test_${name})
         set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY "${test_dir}" TIMEOUT 60)
+        if(name STREQUAL "sftp_navigation") # the MSYS sftp-server it talks to needs ~9 ms per listed file
+            set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+        endif()
     endforeach()
+    # Elle calistirilan performans olcumu; ctest'e dahil degildir.
+    add_executable(bench_workspace EXCLUDE_FROM_ALL tests/bench_workspace.cpp)
+    target_link_libraries(bench_workspace PRIVATE ft_gui ft_core)
+    target_compile_options(bench_workspace PRIVATE /utf-8 /EHsc)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     if(Python3_Interpreter_FOUND)
         add_test(NAME ssh_loopback COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/test_ssh_loopback.py"

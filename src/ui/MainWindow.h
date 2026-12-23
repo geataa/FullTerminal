@@ -134,7 +134,16 @@ private:
     bool BeginInlineCellEdit(db::Session& session, db::Document& doc, int row, int col);
     bool CommitInlineCellEdit(db::Session& session, db::Document& doc, int advanceCol = 0);
     void NewDatabaseTab(const db::Profile& profile);
-    void DatabaseExecute(bool selection);
+    // Neyin calistirilacagi: secim yoksa tumu / secim yoksa imlecteki ifade / her zaman tumu.
+    enum class DbRun { Selection, Statement, All };
+    std::wstring DatabaseSql(const db::Session& session, const db::Document& doc, DbRun scope) const;
+    void DatabaseExecute(DbRun scope);
+    void DatabaseExport(db::Session& session, db::Document& doc, db::ExportFormat format);
+    void ApplyDatabaseFilter(db::Session& session, db::Document& doc);
+    void DrawDatabaseStructure(const D2D1_RECT_F& a, db::Session& session, db::Document& doc);
+    void ForgetDatabaseAreas(const db::Document& doc);
+    void SaveDatabaseHistory();
+    void ClearDatabaseHistory(const std::wstring& profile);
     void DatabaseFile(bool save);
     bool DatabaseKey(WPARAM key, bool ctrl, bool shift);
     enum class DbDragKind { None, ExplorerSplit, SqlSplit, ColResize, VScroll, HScroll };
@@ -148,6 +157,7 @@ private:
     DbDragKind m_dbDrag = DbDragKind::None;
     int m_dbDragCol = -1;
     float m_dbDragStartMouse = 0.0f, m_dbDragStartVal = 0.0f;
+    ULONGLONG m_dbProgressTick = 0;
     D2D1_RECT_F m_dbExplorer{}, m_dbGrid{}, m_dbEditor{}, m_dbRowEditor{}, m_dbSaveBtn{}, m_dbSubtabs{}, m_dbActiveSubtabClose{};
     void DrawKnownHostsScreen(const D2D1_RECT_F& a);
     void DrawSnippetsScreen(const D2D1_RECT_F& a);
@@ -251,7 +261,8 @@ private:
     void ShowSftpContextMenu(POINT screenPt, int clientX, int clientY);
     std::wstring SftpItemAtPoint(SftpController* ctrl, bool remote, int x, int y) const;
     void StartRenameTab(size_t tabIdx);
-    void OpenRemoteFile(const std::wstring& remoteFileName);
+    void OpenRemoteFile(const std::wstring& remoteFileName, bool link = false);
+    bool IsLiveSftpController(const SftpController* sftp) const;
     void PickAndUploadExternalFiles(SftpController* sftp);
     bool HandleSftpKey(WPARAM vk, bool ctrl, bool shift);
     void OnFilesDropped(const std::vector<std::wstring>& files, POINT pt);
@@ -357,6 +368,13 @@ private:
     std::vector<SftpHitRow> m_sftpHitRows;
     std::wstring m_sftpLocalDisplayedPath, m_sftpRemoteDisplayedPath;
     std::unique_ptr<SftpController> m_sftp;
+    SftpController* m_sftpPickUploadPending = nullptr;
+    enum class SftpAction { None, Upload, Download, Delete };
+    struct SftpRequest { SftpAction action = SftpAction::None; SftpController* controller = nullptr; bool remote = false; std::wstring name; };
+    SftpRequest m_sftpRequest; // cizimden gelen istek; onay penceresi kare bitince acilir
+    void RunSftpRequest(SftpRequest request);
+    bool ConfirmSftpUpload(SftpController* sftp, const std::vector<std::wstring>& localPaths);
+    void OpenRemoteEntry(SftpController* sftp, const FileItem& item);
     std::wstring m_knownHostsFilter;
     float        m_knownHostsScroll = 0.0f;
     std::wstring m_sftpLocalFilter;
@@ -367,6 +385,8 @@ private:
     std::wstring m_sftpSelRemote;
     float        m_sftpLocalScroll = 0.0f;
     float        m_sftpRemoteScroll = 0.0f;
+    bool         m_sftpFollowSelection = false; // klavyeyle gezinirken secili satir gorunur kalsin
+    int          m_sftpPageRows = 10;
     bool         m_sftpNewFolderPrompt = false;
     bool         m_sftpNewFolderIsRemote = false;
     std::wstring m_sftpNewFolderName;

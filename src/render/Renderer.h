@@ -52,6 +52,7 @@
 #endif
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <map>
@@ -128,6 +129,23 @@ public:
 
 private:
     friend class WindowPresentationTest;
+    // Metin olcumu Windows'ta bir DirectWrite yerlesimi kurar (~10-20 us), Linux'ta her harfi arar;
+    // arayuz her karede ayni metinleri olctugu icin genislikler saklanir.
+    struct TextKey { uint64_t format; std::wstring text; };
+    struct TextRef { uint64_t format; std::wstring_view text; };
+    struct TextHash {
+        using is_transparent = void;
+        size_t operator()(const TextRef& k) const { return std::hash<std::wstring_view>{}(k.text) ^ (size_t)(k.format * 0x9E3779B97F4A7C15ull); }
+        size_t operator()(const TextKey& k) const { return (*this)(TextRef{ k.format, k.text }); }
+    };
+    struct TextEqual {
+        using is_transparent = void;
+        template <class A, class B> bool operator()(const A& a, const B& b) const {
+            return a.format == b.format && std::wstring_view(a.text) == std::wstring_view(b.text);
+        }
+    };
+    std::unordered_map<TextKey, float, TextHash, TextEqual> m_textWidths;
+
 #if defined(_WIN32)
     using Face = Microsoft::WRL::ComPtr<IDWriteFontFace>;
 
@@ -168,6 +186,7 @@ private:
 
     std::map<uint64_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> m_brushes;
     std::map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>>    m_formats;
+
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_cellBrush;
 #else
     // Linux OpenGL + FreeType

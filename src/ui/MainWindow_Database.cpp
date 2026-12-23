@@ -66,6 +66,46 @@ const wchar_t* EngineShortTag(db::Engine e) {
     }
 }
 
+db::SqlFlavor FlavorOf(db::Engine e) {
+    return e == db::Engine::MySQL ? db::SqlFlavor::MySql : e == db::Engine::SqlServer ? db::SqlFlavor::SqlServer : db::SqlFlavor::Standard;
+}
+
+constexpr db::FilterOp kFilterOps[] = {
+    db::FilterOp::Contains, db::FilterOp::StartsWith, db::FilterOp::EndsWith, db::FilterOp::Equals, db::FilterOp::NotEquals,
+    db::FilterOp::Greater, db::FilterOp::GreaterEq, db::FilterOp::Less, db::FilterOp::LessEq, db::FilterOp::IsNull, db::FilterOp::NotNull };
+
+std::wstring FilterOpLabel(db::FilterOp op) {
+    switch (op) {
+    case db::FilterOp::Contains:   return TrText(L"contains", L"içerir");
+    case db::FilterOp::StartsWith: return TrText(L"starts with", L"ile başlar");
+    case db::FilterOp::EndsWith:   return TrText(L"ends with", L"ile biter");
+    case db::FilterOp::NotEquals:  return L"≠";
+    case db::FilterOp::Greater:    return L">";
+    case db::FilterOp::GreaterEq:  return L"≥";
+    case db::FilterOp::Less:       return L"<";
+    case db::FilterOp::LessEq:     return L"≤";
+    case db::FilterOp::IsNull:     return L"IS NULL";
+    case db::FilterOp::NotNull:    return L"IS NOT NULL";
+    default:                       return L"=";
+    }
+}
+
+std::wstring GroupDigits(int64_t n) {
+    std::wstring out = std::to_wstring(n);
+    const wchar_t* mark = TrText(L",", L".");
+    for (ptrdiff_t i = (ptrdiff_t)out.size() - 3; i > (n < 0 ? 1 : 0); i -= 3) out.insert((size_t)i, mark);
+    return out;
+}
+
+std::wstring FileStem(std::wstring name) {
+    for (auto& c : name) if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+    return name.empty() ? L"results" : name;
+}
+
+// Salt okunur metin alanlari (DDL, hucre inceleyici) duzenleyiciyle cakismayan kimlikler kullanir.
+int DdlAreaId(const db::Document& d) { return -2 * d.editorId; }
+int InspectAreaId(const db::Document& d) { return -2 * d.editorId - 1; }
+
 std::wstring LowerStr(std::wstring v) {
     for (auto& c : v) c = (wchar_t)towlower(c);
     return v;
@@ -153,12 +193,13 @@ void ComputeAutoColWidths(Renderer& r, db::Document& d, const db::ResultSet& set
             } else if (v.binary) {
                 cellPx = r.MeasureText(L"[BLOB]", 10.0f * s, true) + 12.0f * s;
             } else {
-                const auto clean = SanitizeSingleLine(*v.text, 96);
+                const auto clean = SanitizeSingleLine(*v.text, nCols == 1 ? 256 : 96);
                 cellPx = r.MeasureText(clean, 11.5f * s, false);
             }
             if (cellPx > maxPx) maxPx = cellPx;
         }
-        const float logicalW = std::clamp(std::ceil(maxPx / s) + 24.0f, 76.0f, 300.0f);
+        // Tek sutunlu sonuclar (EXPLAIN, DDL, JSON) alani kullanabilsin.
+        const float logicalW = std::clamp(std::ceil(maxPx / s) + 24.0f, 76.0f, nCols == 1 ? 1100.0f : 300.0f);
         d.colWidths[c] = logicalW;
     }
 }
@@ -197,6 +238,7 @@ void MainWindow::NewDatabaseTab(const db::Profile& profile) {
     m_broadcastMode = false;
     auto tab = std::make_shared<TerminalTab>();
     tab->StartDatabase(profile);
+    if (auto* session = tab->Database()) session->history = db::LoadHistory(m_dataDir, profile.id);
     m_tabs.push_back(tab);
     m_tabLayouts.push_back(std::make_unique<PaneLayout>(tab));
     m_active = m_tabs.size() - 1;
@@ -208,10 +250,35 @@ void MainWindow::NewDatabaseTab(const db::Profile& profile) {
     SaveSession();
 }
 
+void MainWindow::ForgetDatabaseAreas(const db::Document& doc) {
+    m_ui.ForgetArea(doc.editorId);
+    m_ui.ForgetArea(DdlAreaId(doc));
+    m_ui.ForgetArea(InspectAreaId(doc));
+}
+
+void MainWindow::SaveDatabaseHistory() {
+    for (const auto& tab : m_tabs) {
+        auto* session = tab ? tab->Database() : nullptr;
+        if (!session || !session->historyDirty || session->busy) continue;
+        session->historyDirty = false;
+        db::SaveHistory(m_dataDir, session->Connection().id, session->history);
+    }
+}
+
+void MainWindow::ClearDatabaseHistory(const std::wstring& profile) {
+    for (const auto& tab : m_tabs) {
+        auto* session = tab ? tab->Database() : nullptr;
+        if (!session || session->Connection().id != profile) continue;
+        session->history.clear();
+        session->historyDirty = false;
+    }
+    db::SaveHistory(m_dataDir, profile, {});
+}
+
 void MainWindow::CloseDatabaseDocument(db::Session& session, uint64_t docId) {
     auto* doc = session.Find(docId);
     if (!doc) return;
-    if (!doc->tableView && doc->sql != doc->savedSql) {
+    if (!doc->tableView && !SameText(doc->sql, doc->savedSql)) {
         if (MessageBoxW(m_hwnd,
                         TrText(L"Discard unsaved SQL?", L"Kaydedilmemiş SQL silinsin mi?"),
                         L"FullTerminal", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) {
@@ -219,7 +286,7 @@ void MainWindow::CloseDatabaseDocument(db::Session& session, uint64_t docId) {
         }
     }
     const bool wasActive = (session.active == docId);
-    m_ui.ForgetArea(doc->editorId);
+    ForgetDatabaseAreas(*doc);
     std::erase_if(session.documents, [&](const auto& item) { return item.id == docId; });
     if (session.documents.empty()) {
         session.NewEditor();
@@ -526,7 +593,7 @@ void MainWindow::DrawDatabaseConnections(const D2D1_RECT_F& a) {
         const float top = y;
         const float bottom = a.bottom - 66.0f * s;
         const float formW = std::min(right - x, 720.0f * s);
-        const float contentH = (m_dbDraft.engine == db::Engine::SQLite ? 355.0f : 700.0f) * s;
+        const float contentH = (m_dbDraft.engine == db::Engine::SQLite ? 415.0f : 760.0f) * s;
         m_mainScroll = std::clamp(m_mainScroll, 0.0f, std::max(0.0f, contentH - (bottom - top)));
         if (m_ui.Hot(D2D1::RectF(x, top, right, bottom)) && m_in.wheel) {
             m_mainScroll = std::clamp(m_mainScroll - m_in.wheel * 48.0f * s, 0.0f, std::max(0.0f, contentH - (bottom - top)));
@@ -552,6 +619,12 @@ void MainWindow::DrawDatabaseConnections(const D2D1_RECT_F& a) {
             fy += 20.0f * s;
             m_ui.Field(id, D2D1::RectF(fx0, fy, fx1, fy + 30.0f * s), value, hint, secret);
             fy += 38.0f * s;
+        };
+
+        auto timeoutRow = [&](float fx0, float fx1, float fy) {
+            m_r.Text(TrText(L"Statement timeout in seconds (0 = no limit)", L"Sorgu zaman aşımı, saniye (0 = sınırsız)"),
+                     D2D1::RectF(fx0, fy, fx1, fy + 18.0f * s), theme::TextMuted, 11.0f * s);
+            m_ui.NumField(36316, D2D1::RectF(fx0, fy + 20.0f * s, fx0 + 130.0f * s, fy + 50.0f * s), m_dbDraft.queryTimeout, 0, 86400);
         };
 
         // Section 1: General (full-width engine selector prevents label collision)
@@ -641,7 +714,7 @@ void MainWindow::DrawDatabaseConnections(const D2D1_RECT_F& a) {
 
             int tlsMode = !m_dbDraft.encrypt ? 1 : (!m_dbDraft.requireTls ? 0 : (m_dbDraft.trustCertificate ? 2 : 3));
             const bool showCa = (tlsMode == 3 || !m_dbDraft.caFile.empty()) && !external;
-            drawSection(TrText(L"SECURITY & OPTIONS", L"GÜVENLİK VE SEÇENEKLER"), (showCa ? 186.0f : 124.0f) * s, [&](float fx0, float fx1, float fy) {
+            drawSection(TrText(L"SECURITY & OPTIONS", L"GÜVENLİK VE SEÇENEKLER"), (showCa ? 246.0f : 184.0f) * s, [&](float fx0, float fx1, float fy) {
                 std::vector<std::wstring> tlsLabels{
                     TrText(L"TLS: Auto (Prefer)", L"TLS: Otomatik"),
                     TrText(L"TLS: Disabled", L"TLS: Kapalı"),
@@ -670,9 +743,10 @@ void MainWindow::DrawDatabaseConnections(const D2D1_RECT_F& a) {
                 }
                 m_ui.Check(36313, D2D1::RectF(fx0, fy, fx1, fy + 26.0f * s), m_dbDraft.readOnly,
                            TrText(L"Read-only connection (blocks edits in UI)", L"Salt okunur bağlantı (düzenlemeyi engeller)"));
+                timeoutRow(fx0, fx1, fy + 34.0f * s);
             });
         } else {
-            drawSection(TrText(L"SQLITE STORAGE & OPTIONS", L"SQLITE DOSYASI VE SEÇENEKLER"), 136.0f * s, [&](float fx0, float fx1, float fy) {
+            drawSection(TrText(L"SQLITE STORAGE & OPTIONS", L"SQLITE DOSYASI VE SEÇENEKLER"), 190.0f * s, [&](float fx0, float fx1, float fy) {
                 m_r.Text(TrText(L"Database file path (or :memory:)", L"Veritabanı dosya yolu (veya :memory:)"),
                          D2D1::RectF(fx0, fy, fx1, fy + 18.0f * s), theme::TextMuted, 11.0f * s);
                 fy += 20.0f * s;
@@ -685,6 +759,7 @@ void MainWindow::DrawDatabaseConnections(const D2D1_RECT_F& a) {
                 fy += 38.0f * s;
                 m_ui.Check(36313, D2D1::RectF(fx0, fy, fx1, fy + 26.0f * s), m_dbDraft.readOnly,
                            TrText(L"Read-only connection", L"Salt okunur bağlantı"));
+                timeoutRow(fx0, fx1, fy + 34.0f * s);
             });
         }
 
@@ -769,18 +844,79 @@ void MainWindow::DrawDatabaseConnections(const D2D1_RECT_F& a) {
     }
 }
 
-void MainWindow::DatabaseExecute(bool selection) {
+std::wstring MainWindow::DatabaseSql(const db::Session& session, const db::Document& d, DbRun scope) const {
+    if (scope != DbRun::All) {
+        auto text = m_ui.SelectedText(d.editorId, d.sql);
+        if (text.find_first_not_of(L" \t\r\n") != std::wstring::npos) return text;
+        if (scope == DbRun::Statement) {
+            const auto range = db::StatementAt(d.sql, m_ui.CaretAt(d.editorId, d.sql), FlavorOf(session.Connection().engine));
+            if (range.length) return d.sql.substr(range.start, range.length);
+        }
+    }
+    return d.sql;
+}
+
+void MainWindow::DatabaseExecute(DbRun scope) {
     auto* tab = Active();
     if (!tab || !tab->Database()) return;
     auto& session = *tab->Database();
     auto* d = session.Active();
-    if (!d) return;
-    if (d->tableView) {
-        session.LoadTable(d->id);
+    if (!d || session.busy) return;
+    m_dirty = true;
+    if (session.state != db::State::Connected) {
+        Toast(TrText(L"Connect to the database first", L"Önce veritabanına bağlanın"));
         return;
     }
-    session.Execute(d->id, selection ? m_ui.SelectedText(d->editorId, d->sql) : L"");
+    if (d->tableView) {
+        session.RefreshTable(d->id);
+        return;
+    }
+    const auto sql = DatabaseSql(session, *d, scope);
+    if (db::SqlChangesEveryRow(sql, FlavorOf(session.Connection().engine)) &&
+        MessageBoxW(m_hwnd,
+                    TrText(L"This UPDATE or DELETE has no WHERE clause and changes every row of the table. Run it anyway?",
+                           L"Bu UPDATE veya DELETE ifadesinde WHERE yok; tablodaki tüm satırları değiştirir. Yine de çalıştırılsın mı?"),
+                    L"FullTerminal", MB_OKCANCEL | MB_ICONWARNING) != IDOK) {
+        return;
+    }
+    session.Execute(d->id, sql);
+    m_ui.FocusArea(d->editorId);
+}
+
+void MainWindow::DatabaseExport(db::Session& session, db::Document& d, db::ExportFormat format) {
+    std::wstring sql;
+    if (!d.tableView) {
+        // Tam aktarim sorguyu yeniden calistirir; yalniz okuyan tek ifade icin guvenlidir.
+        sql = DatabaseSql(session, d, DbRun::Statement);
+        if (!db::SqlReadsOnly(sql, FlavorOf(session.Connection().engine))) {
+            Toast(TrText(L"Full export needs a single read-only statement (select it or put the caret in it)",
+                         L"Tam aktarım için tek bir okuma sorgusu gerekir (seçin veya imleci içine koyun)"));
+            return;
+        }
+    }
+    const wchar_t* filter = format == db::ExportFormat::Csv ? L"CSV\0*.csv\0" : format == db::ExportFormat::Json ? L"JSON\0*.json\0" : L"SQL\0*.sql\0";
+    const std::wstring extension = db::ExportExtension(format);
+    const auto path = PickDbFile(m_hwnd, true, filter, extension.c_str(), (FileStem(d.name) + L"." + extension).c_str());
+    if (path.empty()) return;
+    if (!session.Export(d.id, path, format, sql)) Toast(TrText(L"Export could not be started", L"Dışa aktarma başlatılamadı"));
     m_dirty = true;
+}
+
+void MainWindow::ApplyDatabaseFilter(db::Session& session, db::Document& d) {
+    if (session.busy || session.state != db::State::Connected) return;
+    if (d.draftColumn < 0 && !d.draftFilter.empty()) {
+        Toast(TrText(L"Choose the column to filter first", L"Önce filtrelenecek sütunu seçin"));
+        return;
+    }
+    const bool needsText = db::FilterNeedsValue(d.draftOp) && d.draftOp != db::FilterOp::Equals && d.draftOp != db::FilterOp::NotEquals;
+    d.filterColumn = needsText && d.draftFilter.empty() ? -1 : d.draftColumn;
+    d.filterOp = d.draftOp;
+    d.filter = d.draftFilter;
+    d.offset = 0;
+    d.scrollRow = 0;
+    d.selectedRow = -1;
+    d.totalRows = -1;
+    session.LoadTable(d.id);
 }
 
 void MainWindow::DatabaseFile(bool save) {
@@ -854,13 +990,13 @@ bool MainWindow::DatabaseKey(WPARAM key, bool ctrl, bool shift) {
 
     // Pressing Enter inside the inline table filter field applies the filter immediately
     if (key == VK_RETURN && m_ui.Focus() == 37290 && d->tableView) {
-        d->offset = 0;
-        s.LoadTable(d->id);
+        ApplyDatabaseFilter(s, *d);
         return true;
     }
 
+    // F5: secim ya da tum betik · Ctrl+Enter: secim ya da imlecteki ifade · Ctrl+Shift+Enter: her zaman tumu
     if ((ctrl && key == VK_RETURN) || key == VK_F5) {
-        DatabaseExecute(ctrl && !shift);
+        DatabaseExecute(key == VK_F5 ? DbRun::Selection : shift ? DbRun::All : DbRun::Statement);
         return true;
     }
     if (key == VK_ESCAPE && s.busy) {
@@ -876,21 +1012,39 @@ bool MainWindow::DatabaseKey(WPARAM key, bool ctrl, bool shift) {
         const size_t setIdx = std::min(d->resultIndex, d->result.sets.size() - 1);
         const auto& set = d->result.sets[setIdx];
         if (!set.rows.empty() && !set.columns.empty()) {
-            if (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT) {
-                int r = d->selectedRow < 0 ? 0 : d->selectedRow;
-                int c = std::clamp(d->selectedColumn, 0, (int)set.columns.size() - 1);
-                if (key == VK_UP) r = std::max(0, r - 1);
-                else if (key == VK_DOWN) r = std::min((int)set.rows.size() - 1, r + 1);
-                else if (key == VK_LEFT) c = std::max(0, c - 1);
-                else if (key == VK_RIGHT) c = std::min((int)set.columns.size() - 1, c + 1);
-                d->selectedRow = r;
-                d->selectedColumn = c;
-                if (r < d->scrollRow) d->scrollRow = r;
+            if (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT ||
+                key == VK_PRIOR || key == VK_NEXT || key == VK_HOME || key == VK_END) {
                 const float scale = m_lay.scale;
                 const float rowH = 26.0f * scale;
                 const float gridH = std::max(rowH, m_dbGrid.bottom - m_dbGrid.top - 38.0f * scale);
                 const int visRows = std::max(1, (int)(gridH / rowH));
+                const int lastRow = (int)set.rows.size() - 1, lastCol = (int)set.columns.size() - 1;
+                int r = std::clamp(d->selectedRow, 0, lastRow);
+                int c = std::clamp(d->selectedColumn, 0, lastCol);
+                switch (key) {
+                case VK_UP:    r = ctrl ? 0 : r - 1; break;
+                case VK_DOWN:  r = ctrl ? lastRow : r + 1; break;
+                case VK_LEFT:  c = c - 1; break;
+                case VK_RIGHT: c = c + 1; break;
+                case VK_PRIOR: r -= std::max(1, visRows - 1); break;
+                case VK_NEXT:  r += std::max(1, visRows - 1); break;
+                case VK_HOME:  c = 0; if (ctrl) r = 0; break;
+                default:       c = lastCol; if (ctrl) r = lastRow; break;
+                }
+                r = std::clamp(r, 0, lastRow);
+                c = std::clamp(c, 0, lastCol);
+                d->selectedRow = r;
+                d->selectedColumn = c;
+                if (r < d->scrollRow) d->scrollRow = r;
                 if (r >= d->scrollRow + visRows) d->scrollRow = r - visRows + 1;
+                if (c < (int)d->colWidths.size()) {
+                    float left = 0.0f;
+                    for (int i = 0; i < c; ++i) left += d->colWidths[i] * scale;
+                    const float right = left + d->colWidths[c] * scale;
+                    const float view = std::max(1.0f, m_dbGrid.right - m_dbGrid.left - 60.0f * scale);
+                    if (right > d->scrollX + view) d->scrollX = right - view;
+                    if (left < d->scrollX) d->scrollX = left;
+                }
                 return true;
             }
             if ((key == VK_F2 || key == VK_RETURN) && !ctrl && !shift && d->selectedRow >= 0) {
@@ -1044,7 +1198,9 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                 session.Cancel();
             }
             rx -= stopW + 6.0f * s;
-            const std::wstring busyTxt = DbStatus(session);
+            const std::wstring busyTxt = session.Exporting()
+                ? TrText(L"Exported ", L"Aktarılan ") + GroupDigits(session.Exporting()->rows) + TrText(L" rows", L" satır")
+                : std::wstring(DbStatus(session));
             const float busyW = std::ceil(m_r.MeasureText(busyTxt, 10.5f * s, true) + 14.0f * s);
             if (rx - busyW > lx + 60.0f * s) {
                 DrawPillBadge(m_r, D2D1::RectF(rx - busyW, hdrR.top + 9.0f * s, rx, hdrR.bottom - 9.0f * s), busyTxt, theme::Amber, s, true);
@@ -1179,7 +1335,6 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
             ey += 28.0f * s;
         }
 
-        const std::wstring needle = LowerStr(session.search);
         if (session.state == db::State::Connecting || (session.busy && session.tables.empty() && session.schemas.empty())) {
             m_r.Text(TrText(L"Connecting & loading catalog...", L"Bağlanılıyor ve şemalar yükleniyor..."),
                      D2D1::RectF(x + 10.0f * s, ey + 6.0f * s, split - 10.0f * s, bottom - 8.0f * s),
@@ -1196,49 +1351,8 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                 session.Connect();
             }
         } else {
-            enum class ItemKind { Section, Database, Schema, Table, Note };
-            struct Item { ItemKind kind; std::wstring title, sub; size_t idx = 0; bool active = false, expanded = false; };
-            std::vector<Item> items;
-            if ((session.showDatabases || !needle.empty()) && !session.databases.empty() && p.engine != db::Engine::SQLite) {
-                std::vector<std::wstring> matchedDbs;
-                for (const auto& dbName : session.databases) {
-                    if (needle.empty() || LowerStr(dbName).find(needle) != std::wstring::npos) matchedDbs.push_back(dbName);
-                }
-                if (!matchedDbs.empty()) {
-                    items.push_back({ ItemKind::Section, std::wstring(TrText(L"DATABASES", L"VERİTABANLARI")) + L" (" + std::to_wstring(matchedDbs.size()) + L")", L"" });
-                    for (const auto& dbName : matchedDbs) {
-                        const bool cur = (dbName == p.database);
-                        items.push_back({ ItemKind::Database, dbName, cur ? TrText(L"active", L"aktif") : TrText(L"switch", L"geç"), 0, cur, false });
-                    }
-                }
-            }
-            std::vector<std::wstring> schemaList = session.schemas;
-            for (const auto& t : session.tables) {
-                if (!t.schema.empty() && std::find(schemaList.begin(), schemaList.end(), t.schema) == schemaList.end()) schemaList.push_back(t.schema);
-            }
-            if (schemaList.empty() && !session.tables.empty()) schemaList.push_back(L"");
-            for (const auto& sch : schemaList) {
-                if (!session.schemaFilter.empty() && sch != session.schemaFilter) continue;
-                const bool schMatches = !needle.empty() && LowerStr(sch).find(needle) != std::wstring::npos;
-                std::vector<size_t> matchedTables;
-                size_t totalInSchema = 0;
-                for (size_t i = 0; i < session.tables.size(); ++i) {
-                    if (session.tables[i].schema != sch) continue;
-                    ++totalInSchema;
-                    const auto full = LowerStr(session.tables[i].schema + L"." + session.tables[i].name + L" " + session.tables[i].type);
-                    if (needle.empty() || schMatches || full.find(needle) != std::wstring::npos) matchedTables.push_back(i);
-                }
-                if (!needle.empty() && !schMatches && matchedTables.empty()) continue;
-                const bool collapsed = needle.empty() && std::find(session.collapsedSchemas.begin(), session.collapsedSchemas.end(), sch) != session.collapsedSchemas.end();
-                if (!sch.empty()) {
-                    items.push_back({ ItemKind::Schema, sch, std::to_wstring(needle.empty() ? totalInSchema : matchedTables.size()), 0, false, !collapsed });
-                }
-                if (!collapsed || sch.empty()) {
-                    if (matchedTables.empty()) items.push_back({ ItemKind::Note, TrText(L"(no tables)", L"(tablo yok)"), L"" });
-                    else for (size_t ti : matchedTables) items.push_back({ ItemKind::Table, session.tables[ti].name, session.tables[ti].type, ti, false, false });
-                }
-            }
-
+            using ItemKind = db::ExplorerItem::Kind;
+            const auto& items = session.Explorer();
             const float rowStep = 26.0f * s;
             const int rows = std::max(1, (int)((bottom - ey - 6.0f * s) / rowStep));
             session.explorerScroll = std::clamp(session.explorerScroll, 0, std::max(0, (int)items.size() - rows));
@@ -1251,7 +1365,8 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                 const auto& it = items[n];
                 const int baseId = 36700 + (n - session.explorerScroll) * 2;
                 if (it.kind == ItemKind::Section) {
-                    m_r.Text(it.title, D2D1::RectF(x + 8.0f * s, ry + 3.0f * s, split - 8.0f * s, ry + 20.0f * s),
+                    m_r.Text(std::wstring(TrText(L"DATABASES", L"VERİTABANLARI")) + L" (" + std::to_wstring(it.count) + L")",
+                             D2D1::RectF(x + 8.0f * s, ry + 3.0f * s, split - 8.0f * s, ry + 20.0f * s),
                              theme::TextMuted, 9.5f * s, Renderer::Align::Left, true);
                     ry += 22.0f * s;
                 } else if (it.kind == ItemKind::Database) {
@@ -1275,7 +1390,7 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                     m_r.Text((it.active ? L"● " : L"○ ") + ElideTail(m_r, it.title, std::max(10.0f, lblR.right - lblR.left - 14.0f * s), 10.5f * s, it.active),
                              lblR, it.active ? theme::AcHi() : theme::Text, 10.5f * s, Renderer::Align::Left, it.active);
                     m_r.PopClip();
-                    m_r.Text(it.sub, D2D1::RectF(rr.right - 38.0f * s, ry, rr.right - 4.0f * s, ry + 24.0f * s),
+                    m_r.Text(it.active ? TrText(L"active", L"aktif") : TrText(L"switch", L"geç"), D2D1::RectF(rr.right - 38.0f * s, ry, rr.right - 4.0f * s, ry + 24.0f * s),
                              it.active ? theme::AcHi() : theme::TextDim, 9.0f * s, Renderer::Align::Right);
                     if (!it.active && m_ui.Button(baseId + 1, D2D1::RectF(split - 4.0f * s - plusW, ry + 1.0f * s, split - 4.0f * s, ry + 23.0f * s), L"+", false, false, online)) {
                         auto copy = p;
@@ -1301,14 +1416,15 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                     m_r.Text((it.expanded ? L"▾ " : L"▸ ") + ElideTail(m_r, it.title, std::max(10.0f, sLblR.right - sLblR.left - 14.0f * s), 10.5f * s, true),
                              sLblR, theme::TextHi, 10.5f * s, Renderer::Align::Left, true);
                     m_r.PopClip();
-                    m_r.Text(it.sub, D2D1::RectF(rr.right - 32.0f * s, ry, rr.right - 6.0f * s, ry + 24.0f * s),
+                    m_r.Text(std::to_wstring(it.count), D2D1::RectF(rr.right - 32.0f * s, ry, rr.right - 6.0f * s, ry + 24.0f * s),
                              theme::TextMuted, 9.5f * s, Renderer::Align::Right);
                     ry += 26.0f * s;
                 } else if (it.kind == ItemKind::Note) {
-                    m_r.Text(it.title, D2D1::RectF(x + 14.0f * s, ry, split - 8.0f * s, ry + 22.0f * s), theme::TextDim, 9.5f * s);
+                    m_r.Text(TrText(L"(no tables)", L"(tablo yok)"), D2D1::RectF(x + 14.0f * s, ry, split - 8.0f * s, ry + 22.0f * s), theme::TextDim, 9.5f * s);
                     ry += 22.0f * s;
                 } else if (it.kind == ItemKind::Table) {
-                    const auto& t = session.tables[it.idx];
+                    if (it.index >= session.tables.size()) break;
+                    const auto& t = session.tables[it.index];
                     const D2D1_RECT_F rr = D2D1::RectF(x + 4.0f * s, ry, split - 4.0f * s, ry + 25.0f * s);
                     const bool selected = d && d->tableView && d->table == t;
                     if (m_ui.Row(baseId, rr, selected) && online) {
@@ -1322,20 +1438,25 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                         std::vector<std::wstring> menu{
                             TrText(L"Open Table", L"Tabloyu Aç"),
                             TrText(L"View Structure", L"Yapıyı Göster"),
+                            TrText(L"View DDL", L"DDL Göster"),
                             TrText(L"New SELECT Query", L"Yeni SELECT Sorgusu"),
                             TrText(L"Copy Table Name", L"Tablo Adını Kopyala")
                         };
                         POINT pt{ (LONG)m_in.mx, (LONG)m_in.my };
                         ClientToScreen(m_hwnd, &pt);
                         const int picked = ShowListMenu(pt, menu);
-                        if (picked == 0 || picked == 1) {
+                        if (picked >= 0 && picked <= 2) {
                             const uint64_t tid = session.OpenTable(t);
-                            if (auto* td = session.Find(tid)) td->structure = (picked == 1);
-                            m_ui.SetFocus(0);
-                        } else if (picked == 2) {
-                            session.NewEditor(L"SELECT * FROM " + db::QualifiedName(p.engine, t) + L";");
+                            if (auto* td = session.Find(tid)) {
+                                td->structure = picked > 0;
+                                td->structureTab = picked == 2 ? 3 : 0;
+                                td->chart = false;
+                            }
                             m_ui.SetFocus(0);
                         } else if (picked == 3) {
+                            session.NewEditor(L"SELECT * FROM " + db::QualifiedName(p.engine, t) + L";");
+                            m_ui.SetFocus(0);
+                        } else if (picked == 4) {
                             ClipboardSetText(m_hwnd, db::QualifiedName(p.engine, t));
                             Toast(TrText(L"Table name copied", L"Tablo adı kopyalandı"));
                         }
@@ -1345,7 +1466,7 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                     }
                     const std::wstring tLower = LowerStr(t.type);
                     const bool isView = tLower.find(L"view") != std::wstring::npos;
-                    const bool isMat = tLower.find(L"materialized") != std::wstring::npos;
+                    const bool isMat = tLower.find(L"materialized") != std::wstring::npos || tLower == L"matview";
                     const bool isPart = tLower.find(L"partition") != std::wstring::npos;
                     const wchar_t* badge = isMat ? L"MV" : (isView ? L"VW" : (isPart ? L"PT" : L"TBL"));
                     const uint32_t bCol = isMat ? theme::Amber : (isView ? theme::Violet : (isPart ? 0x5A9CE8 : theme::Ac()));
@@ -1362,7 +1483,7 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                 }
             }
             if (items.empty()) {
-                m_r.Text(needle.empty() ? TrText(L"No schemas or tables found.", L"Şema veya tablo bulunamadı.") : TrText(L"No matching objects.", L"Eşleşen nesne yok."),
+                m_r.Text(session.search.empty() ? TrText(L"No schemas or tables found.", L"Şema veya tablo bulunamadı.") : TrText(L"No matching objects.", L"Eşleşen nesne yok."),
                          D2D1::RectF(x + 10.0f * s, ey + 6.0f * s, split - 10.0f * s, ey + 56.0f * s),
                          theme::TextMuted, 11.0f * s, Renderer::Align::Left, false, false, 1.0f, true);
             }
@@ -1403,7 +1524,7 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
     for (int n = session.subScroll; n < (int)session.documents.size(); ++n) {
         auto& doc = session.documents[n];
         const bool selected = (doc.id == session.active);
-        const bool dirtySql = (!doc.tableView && doc.sql != doc.savedSql);
+        const bool dirtySql = (!doc.tableView && !SameText(doc.sql, doc.savedSql));
         const std::wstring rawTitle = doc.name + (dirtySql ? L" ●" : L"");
         const float wantedW = std::clamp(std::ceil(m_r.MeasureText(rawTitle, 11.5f * s, selected) + 52.0f * s), 96.0f * s, 188.0f * s);
         if (tx + 72.0f * s > tabsLimitRight - plusTabW && n > session.subScroll) break;
@@ -1539,40 +1660,58 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
         const float expW = MeasureBtnW(m_r, expLbl, s, 72.0f, 16.0f);
         const D2D1_RECT_F expBtnR = D2D1::RectF(txRight - expW, ty, txRight, ty + tbRowH);
         const bool hasRows = !d->result.sets.empty();
-        if (m_ui.Button(37125, expBtnR, expLbl, false, false, hasRows || d->tableView)) {
-            std::vector<std::wstring> menu{
-                TrText(L"Export CSV...", L"CSV Olarak Dışa Aktar..."),
-                TrText(L"Export JSON...", L"JSON Olarak Dışa Aktar..."),
-                TrText(L"Copy Selected Row (CSV)", L"Seçili Satırı Kopyala (CSV)"),
-                TrText(L"Copy Selected Row (JSON)", L"Seçili Satırı Kopyala (JSON)"),
-                TrText(L"Auto-fit All Columns", L"Tüm Sütunları Sığdır")
-            };
-            if (d->tableView) menu.push_back(TrText(L"Copy SELECT SQL", L"SELECT SQL Kopyala"));
+        if (m_ui.Button(37125, expBtnR, expLbl, false, false, hasRows || online)) {
+            enum : int { AllCsv, AllJson, AllSql, LoadedCsv, LoadedJson, RowCsv, RowJson, SelectSql, None };
+            std::vector<std::wstring> menu;
+            std::vector<int> acts;
+            const auto add = [&](int act, const std::wstring& label) { menu.push_back(label); acts.push_back(act); };
+            const std::wstring all = d->tableView ? TrText(L"All rows", L"Tüm satırlar") : TrText(L"Whole query result", L"Sorgunun tüm sonucu");
+            if (online) {
+                add(AllCsv, all + L" → CSV...");
+                add(AllJson, all + L" → JSON...");
+                add(AllSql, all + L" → SQL INSERT...");
+            }
+            if (hasRows) {
+                if (!menu.empty()) add(None, L"---");
+                const std::wstring loaded = TrText(L"Loaded rows", L"Yüklü satırlar");
+                add(LoadedCsv, loaded + L" → CSV...");
+                add(LoadedJson, loaded + L" → JSON...");
+                if (d->selectedRow >= 0) {
+                    add(None, L"---");
+                    add(RowCsv, TrText(L"Copy Selected Row (CSV)", L"Seçili Satırı Kopyala (CSV)"));
+                    add(RowJson, TrText(L"Copy Selected Row (JSON)", L"Seçili Satırı Kopyala (JSON)"));
+                }
+            }
+            if (d->tableView) {
+                add(None, L"---");
+                add(SelectSql, TrText(L"Copy SELECT SQL", L"SELECT SQL Kopyala"));
+            }
             POINT pt{ (LONG)expBtnR.left, (LONG)expBtnR.bottom };
             ClientToScreen(m_hwnd, &pt);
             const int picked = ShowListMenu(pt, menu);
-            if (picked == 0 && hasRows) {
+            const int act = picked >= 0 && picked < (int)acts.size() ? acts[picked] : None;
+            if (act == AllCsv || act == AllJson || act == AllSql) {
+                DatabaseExport(session, *d, act == AllCsv ? db::ExportFormat::Csv : act == AllJson ? db::ExportFormat::Json : db::ExportFormat::SqlInsert);
+            } else if ((act == LoadedCsv || act == LoadedJson) && hasRows) {
                 const auto& set = d->result.sets[std::min(d->resultIndex, d->result.sets.size() - 1)];
-                const auto path = PickDbFile(m_hwnd, true, L"CSV\0*.csv\0", L"csv", L"results.csv");
-                if (!path.empty() && !WriteDbFile(path, db::Csv(set))) Toast(TrText(L"CSV export failed", L"CSV aktarılamadı"));
-            } else if (picked == 1 && hasRows) {
-                const auto& set = d->result.sets[std::min(d->resultIndex, d->result.sets.size() - 1)];
-                const auto path = PickDbFile(m_hwnd, true, L"JSON\0*.json\0", L"json", L"results.json");
-                if (!path.empty() && !WriteDbFile(path, db::JsonRows(set))) Toast(TrText(L"JSON export failed", L"JSON aktarılamadı"));
-            } else if ((picked == 2 || picked == 3) && hasRows && d->selectedRow >= 0) {
+                const bool csv = act == LoadedCsv;
+                const auto path = PickDbFile(m_hwnd, true, csv ? L"CSV\0*.csv\0" : L"JSON\0*.json\0", csv ? L"csv" : L"json",
+                                             (FileStem(d->name) + (csv ? L".csv" : L".json")).c_str());
+                if (!path.empty()) {
+                    Toast(WriteDbFile(path, csv ? db::Csv(set) : db::JsonRows(set))
+                              ? GroupDigits((int64_t)set.rows.size()) + TrText(L" rows exported", L" satır aktarıldı")
+                              : std::wstring(TrText(L"Export failed", L"Dışa aktarılamadı")));
+                }
+            } else if ((act == RowCsv || act == RowJson) && hasRows && d->selectedRow >= 0) {
                 const auto& set = d->result.sets[std::min(d->resultIndex, d->result.sets.size() - 1)];
                 if (d->selectedRow < (int)set.rows.size()) {
                     db::ResultSet one;
                     one.columns = set.columns;
                     one.rows.push_back(set.rows[d->selectedRow]);
-                    ClipboardSetText(m_hwnd, picked == 2 ? db::Csv(one) : db::JsonRows(one));
+                    ClipboardSetText(m_hwnd, act == RowCsv ? db::Csv(one) : db::JsonRows(one));
                     Toast(TrText(L"Row copied", L"Satır kopyalandı"));
                 }
-            } else if (picked == 4 && hasRows) {
-                const auto& set = d->result.sets[std::min(d->resultIndex, d->result.sets.size() - 1)];
-                ComputeAutoColWidths(m_r, *d, set, s);
-                d->scrollX = 0.0f;
-            } else if (picked == 5 && d->tableView) {
+            } else if (act == SelectSql) {
                 ClipboardSetText(m_hwnd, L"SELECT * FROM " + db::QualifiedName(p.engine, d->table) + L";");
                 Toast(TrText(L"SQL copied", L"SQL kopyalandı"));
             }
@@ -1593,7 +1732,7 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
 
             // Left CRUD buttons
             Toolbar act{ m_ui, m_r, s, txLeft, txRight, txLeft, ty, tbRowH, 37100 };
-            if (act.Button(TrText(L"↻", L"↻"), 28.0f, true, online, false, 12.0f)) session.LoadTable(d->id);
+            if (act.Button(TrText(L"↻", L"↻"), 28.0f, true, online, false, 12.0f)) session.RefreshTable(d->id);
             if (act.Button(TrText(L"+ Row", L"+ Satır"), 58.0f, false, online && !p.readOnly && !d->tableColumns.empty(), false, 14.0f)) {
                 d->editRow.assign(d->tableColumns.size(), {});
                 d->include.assign(d->tableColumns.size(), false);
@@ -1623,12 +1762,13 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
             // Inline Filter controls on the SAME row when width allows, wrapping cleanly if narrow
             float fx = act.x + 6.0f * s;
             float fy = act.y;
-            const bool hasActiveFilter = (d->filterColumn >= 0 || !d->filter.empty() || d->filterNull);
-            const std::wstring colLbl = (d->filterColumn >= 0 && d->filterColumn < (int)d->tableColumns.size())
-                ? Trunc(d->tableColumns[d->filterColumn].name, 14) + L" ▾"
+            const bool hasActiveFilter = (d->filterColumn >= 0 || d->draftColumn >= 0 || !d->draftFilter.empty());
+            const bool wantsText = db::FilterNeedsValue(d->draftOp);
+            const std::wstring colLbl = (d->draftColumn >= 0 && d->draftColumn < (int)d->tableColumns.size())
+                ? Trunc(d->tableColumns[d->draftColumn].name, 14) + L" ▾"
                 : std::wstring(TrText(L"Filter col ▾", L"Sütun ▾"));
             const float colW = MeasureBtnW(m_r, colLbl, s, 76.0f, 14.0f);
-            const std::wstring opLbl = d->filterNull ? L"IS NULL" : L"=";
+            const std::wstring opLbl = FilterOpLabel(d->draftOp) + L" ▾";
             const float opW = MeasureBtnW(m_r, opLbl, s, 30.0f, 12.0f);
             const std::wstring applyLbl = TrText(L"Apply", L"Uygula");
             const float applyW = MeasureBtnW(m_r, applyLbl, s, 50.0f, 14.0f);
@@ -1645,39 +1785,54 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
                 fx += 2.0f * s;
             }
 
-            if (m_ui.Button(37200, D2D1::RectF(fx, fy, fx + colW, fy + tbRowH), colLbl, d->filterColumn >= 0, false, online)) {
+            if (m_ui.Button(37200, D2D1::RectF(fx, fy, fx + colW, fy + tbRowH), colLbl, d->draftColumn >= 0, false, online)) {
                 std::vector<std::wstring> names{ TrText(L"No filter", L"Filtre yok") };
                 for (const auto& c : d->tableColumns) names.push_back(c.name);
                 POINT pt{ (LONG)fx, (LONG)(fy + tbRowH) };
                 ClientToScreen(m_hwnd, &pt);
                 const int n = ShowListMenu(pt, names);
-                if (n >= 0) d->filterColumn = n - 1;
+                if (n == 0) {
+                    const bool applied = d->filterColumn >= 0;
+                    d->draftColumn = -1;
+                    d->draftFilter.clear();
+                    if (applied) ApplyDatabaseFilter(session, *d);
+                } else if (n > 0) {
+                    d->draftColumn = n - 1;
+                    if (!wantsText || !d->draftFilter.empty()) ApplyDatabaseFilter(session, *d);
+                    else m_ui.SetFocus(37290);
+                }
                 m_r.PopClip();
                 return;
             }
             fx += colW + 4.0f * s;
-            if (m_ui.Button(37201, D2D1::RectF(fx, fy, fx + opW, fy + tbRowH), opLbl, d->filterNull)) {
-                d->filterNull = !d->filterNull;
+            if (m_ui.Button(37201, D2D1::RectF(fx, fy, fx + opW, fy + tbRowH), opLbl, false, false, online)) {
+                std::vector<std::wstring> names;
+                for (const auto op : kFilterOps) names.push_back(FilterOpLabel(op));
+                POINT pt{ (LONG)fx, (LONG)(fy + tbRowH) };
+                ClientToScreen(m_hwnd, &pt);
+                const int n = ShowListMenu(pt, names);
+                if (n >= 0 && n < (int)std::size(kFilterOps)) {
+                    d->draftOp = kFilterOps[n];
+                    if (d->draftColumn >= 0 && (!db::FilterNeedsValue(d->draftOp) || !d->draftFilter.empty())) ApplyDatabaseFilter(session, *d);
+                    else m_ui.SetFocus(37290);
+                }
+                m_r.PopClip();
+                return;
             }
             fx += opW + 4.0f * s;
 
             const float fieldW = std::clamp(txRight - fx - applyW - (clrW > 0 ? clrW + 4.0f * s : 0.0f) - 4.0f * s, 60.0f * s, 210.0f * s);
-            if (!d->filterNull) {
-                m_ui.Field(37290, D2D1::RectF(fx, fy, fx + fieldW, fy + tbRowH), d->filter, TrText(L"Exact value (Enter)...", L"Tam değer (Enter)..."));
+            if (wantsText) {
+                m_ui.Field(37290, D2D1::RectF(fx, fy, fx + fieldW, fy + tbRowH), d->draftFilter, TrText(L"Value (Enter)...", L"Değer (Enter)..."));
                 fx += fieldW + 4.0f * s;
             }
-            if (m_ui.Button(37202, D2D1::RectF(fx, fy, fx + applyW, fy + tbRowH), applyLbl, false, false, online)) {
-                d->offset = 0;
-                session.LoadTable(d->id);
-            }
+            if (m_ui.Button(37202, D2D1::RectF(fx, fy, fx + applyW, fy + tbRowH), applyLbl, false, false, online)) ApplyDatabaseFilter(session, *d);
             fx += applyW + 4.0f * s;
             if (hasActiveFilter) {
                 if (m_ui.Button(37203, D2D1::RectF(fx, fy, fx + clrW, fy + tbRowH), L"×", false, true, online)) {
-                    d->filterColumn = -1;
-                    d->filterNull = false;
-                    d->filter.clear();
-                    d->offset = 0;
-                    session.LoadTable(d->id);
+                    d->draftColumn = -1;
+                    d->draftFilter.clear();
+                    ApplyDatabaseFilter(session, *d);
                 }
             }
             sy = fy + tbRowH + 8.0f * s;
@@ -1718,11 +1873,14 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
             }
 
             Toolbar act{ m_ui, m_r, s, txLeft, txRight, txLeft, ty, tbRowH, 37100 };
-            if (act.Button(TrText(L"▶ Run · F5", L"▶ Çalıştır · F5"), 94.0f, true, online, false, 18.0f)) {
-                DatabaseExecute(true);
-            }
+            if (act.Button(TrText(L"▶ Run · F5", L"▶ Çalıştır · F5"), 94.0f, true, online, false, 18.0f)) DatabaseExecute(DbRun::Selection);
+            if (act.Button(TrText(L"Statement · Ctrl+↵", L"İfade · Ctrl+↵"), 100.0f, false, online, false, 16.0f)) DatabaseExecute(DbRun::Statement);
             if (act.Button(L"EXPLAIN", 68.0f, false, online && p.engine != db::Engine::SqlServer && p.engine != db::Engine::Odbc, false, 16.0f)) {
-                session.Execute(d->id, (p.engine == db::Engine::SQLite ? L"EXPLAIN QUERY PLAN " : p.engine == db::Engine::Oracle ? L"EXPLAIN PLAN FOR " : L"EXPLAIN ") + d->sql);
+                const auto statement = DatabaseSql(session, *d, DbRun::Statement);
+                const auto words = db::SqlWords(statement, FlavorOf(p.engine));
+                const bool already = !words.empty() && words[0].text == L"EXPLAIN";
+                session.Execute(d->id, (already ? L"" : p.engine == db::Engine::SQLite ? L"EXPLAIN QUERY PLAN " : p.engine == db::Engine::Oracle ? L"EXPLAIN PLAN FOR " : L"EXPLAIN ") + statement);
+                m_ui.FocusArea(d->editorId);
             }
             if (act.Button(TrText(L"Open", L"Aç"), 52.0f, false, true, false, 16.0f)) {
                 DatabaseFile(false);
@@ -1731,15 +1889,19 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
             }
             if (act.Button(TrText(L"Save", L"Kaydet"), 56.0f, false, true, false, 16.0f)) DatabaseFile(true);
             if (act.Button(TrText(L"History ▾", L"Geçmiş ▾"), 74.0f, false, !session.history.empty(), false, 16.0f)) {
+                constexpr size_t kShown = 30;   // menu ekrana sigsin; daha eskiler listede kalir
                 std::vector<std::wstring> labels;
-                for (auto text : session.history) {
-                    std::replace(text.begin(), text.end(), L'\n', L' ');
-                    labels.push_back(Trunc(text, 90));
-                }
+                for (size_t i = 0; i < session.history.size() && i < kShown; ++i) labels.push_back(Trunc(SanitizeSingleLine(session.history[i], 200), 90));
+                const int clearIndex = (int)labels.size() + 1;
+                labels.push_back(L"---");
+                labels.push_back(TrText(L"Clear history", L"Geçmişi temizle"));
                 POINT pt{ (LONG)cx, (LONG)act.Bottom() };
                 ClientToScreen(m_hwnd, &pt);
                 const int n = ShowListMenu(pt, labels);
-                if (n >= 0 && n < (int)session.history.size()) {
+                if (n == clearIndex) {
+                    const auto profile = p.id;
+                    ClearDatabaseHistory(profile);
+                } else if (n >= 0 && n + 1 < clearIndex) {
                     session.NewEditor(session.history[n]);
                     m_ui.SetFocus(0);
                     m_r.PopClip();
@@ -1766,7 +1928,10 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
 
             const float edH = std::clamp(availH * session.sqlEditorRatio, minEdH, maxEdH);
             m_dbEditor = D2D1::RectF(cx, sy, right, std::min(bottom, sy + edH));
-            m_ui.TextArea(d->editorId, m_dbEditor, d->sql, L"SELECT ...", true, true);
+            AreaOptions look;
+            look.sql = look.lineNumbers = true;
+            look.flavor = FlavorOf(p.engine);
+            m_ui.TextArea(d->editorId, m_dbEditor, d->sql, L"SELECT ...", true, look);
 
             const D2D1_RECT_F gripBar = D2D1::RectF(cx, m_dbEditor.bottom, right, m_dbEditor.bottom + 7.0f * s);
             const bool gripHot = m_ui.Hot(gripBar) || m_dbDrag == DbDragKind::SqlSplit;
@@ -1810,6 +1975,179 @@ void MainWindow::DrawDatabaseWorkspace(const D2D1_RECT_F& a, db::Session& sessio
     m_r.PopClip();
 }
 
+// Sutunlar | Dizinler | Yabanci anahtarlar | DDL. Son ucu istendiginde tek seferde okunur.
+void MainWindow::DrawDatabaseStructure(const D2D1_RECT_F& a, db::Session& session, db::Document& d) {
+    const float s = m_lay.scale;
+    const bool online = !session.busy && session.state == db::State::Connected;
+    const float btnH = 24.0f * s;
+    const float stripY = m_dbGrid.top + 5.0f * s;
+    const float top = stripY + btnH + 6.0f * s;
+    const std::wstring names[] = { TrText(L"Columns", L"Sütunlar"), TrText(L"Indexes", L"Dizinler"), TrText(L"Foreign keys", L"Yabancı anahtarlar"), L"DDL" };
+    float tx = m_dbGrid.left + 6.0f * s;
+    for (int i = 0; i < 4; ++i) {
+        const float w = MeasureBtnW(m_r, names[i], s, 60.0f, 18.0f);
+        if (m_ui.Button(37420 + i, D2D1::RectF(tx, stripY, tx + w, stripY + btnH), names[i], d.structureTab == i)) {
+            d.structureTab = i;
+            d.scrollRow = 0;
+        }
+        tx += w + 4.0f * s;
+    }
+
+    if (d.structureTab > 0) {
+        if (!d.detailsLoaded && !d.detailsWanted && online) d.detailsWanted = session.LoadDetails(d.id);
+        const auto message = [&](const std::wstring& text, uint32_t color) {
+            m_r.Text(text, D2D1::RectF(m_dbGrid.left + 14.0f * s, top + 8.0f * s, m_dbGrid.right - 14.0f * s, m_dbGrid.bottom - 8.0f * s),
+                     color, 11.5f * s, Renderer::Align::Left, false, false, 1.0f, true);
+        };
+        const auto& sets = d.details.sets;
+        const size_t index = (size_t)d.structureTab - 1;
+        const std::wstring problem = !d.details.error.empty() ? d.details.error : d.details.information;
+        if (!d.detailsLoaded) {
+            message(session.state == db::State::Connected ? TrText(L"Reading structure...", L"Yapı okunuyor...")
+                                                          : TrText(L"Not connected.", L"Bağlı değil."), theme::TextMuted);
+        } else if (index >= sets.size() || sets[index].rows.empty() ||
+                   (index == 2 && (sets[index].rows[0].empty() || !sets[index].rows[0][0].text))) {
+            message(!problem.empty() ? problem
+                    : index == 0 ? std::wstring(TrText(L"This object has no indexes.", L"Bu nesnede dizin yok."))
+                    : index == 1 ? std::wstring(TrText(L"This object has no foreign keys.", L"Bu nesnede yabancı anahtar yok."))
+                                 : std::wstring(TrText(L"No definition is available for this object.", L"Bu nesne için tanım alınamadı.")),
+                    !problem.empty() ? theme::Amber : theme::TextMuted);
+        } else if (index == 2) {
+            auto& ddl = *d.details.sets[2].rows[0][0].text;
+            const std::wstring copy = TrText(L"Copy", L"Kopyala"), open = TrText(L"Open in editor", L"Düzenleyicide aç");
+            const float copyW = MeasureBtnW(m_r, copy, s, 60.0f, 18.0f), openW = MeasureBtnW(m_r, open, s, 90.0f, 18.0f);
+            float bx = m_dbGrid.right - 6.0f * s;
+            if (bx - copyW - openW - 4.0f * s > tx) {
+                if (m_ui.Button(37426, D2D1::RectF(bx - copyW, stripY, bx, stripY + btnH), copy)) {
+                    ClipboardSetText(m_hwnd, ddl);
+                    Toast(TrText(L"DDL copied", L"DDL kopyalandı"));
+                }
+                bx -= copyW + 4.0f * s;
+                if (m_ui.Button(37427, D2D1::RectF(bx - openW, stripY, bx, stripY + btnH), open)) {
+                    const std::wstring text = ddl;
+                    session.NewEditor(text);
+                    m_ui.SetFocus(0);
+                    m_r.PopClip();
+                    return;
+                }
+            }
+            AreaOptions look;
+            look.sql = look.lineNumbers = look.readOnly = true;
+            look.flavor = FlavorOf(session.Connection().engine);
+            m_ui.TextArea(DdlAreaId(d), D2D1::RectF(m_dbGrid.left + 6.0f * s, top, m_dbGrid.right - 6.0f * s, m_dbGrid.bottom - 6.0f * s), ddl, L"", true, look);
+        } else {
+            const auto& set = sets[index];
+            const float hdrH = 28.0f * s, rowH = 26.0f * s, left = m_dbGrid.left + 6.0f * s, right = m_dbGrid.right - 6.0f * s;
+            std::vector<float> widths;
+            float total = 0.0f;
+            for (size_t c = 0; c < set.columns.size(); ++c) {
+                float w = m_r.MeasureText(set.columns[c].name, 11.0f * s, true);
+                for (size_t row = 0; row < set.rows.size() && row < 60; ++row) {
+                    if (c < set.rows[row].size()) w = std::max(w, m_r.MeasureText(set.rows[row][c].text.value_or(L""), 11.0f * s, false, true));
+                }
+                widths.push_back(std::clamp(w + 20.0f * s, 60.0f * s, 340.0f * s));
+                total += widths.back();
+            }
+            if (!widths.empty() && total < right - left) widths.back() += right - left - total;
+            const int vis = std::max(1, (int)((m_dbGrid.bottom - top - hdrH) / rowH));
+            const int maxScroll = std::max(0, (int)set.rows.size() - vis);
+            if (m_ui.Hot(m_dbGrid) && m_in.wheel) d.scrollRow -= m_in.wheel * 3;
+            d.scrollRow = std::clamp(d.scrollRow, 0, maxScroll);
+            m_r.Fill(D2D1::RectF(m_dbGrid.left, top, m_dbGrid.right, top + hdrH), theme::Elevated);
+            for (int n = d.scrollRow - 1; n < (int)set.rows.size(); ++n) {
+                const bool header = n < d.scrollRow;
+                const float ry = header ? top : top + hdrH + (n - d.scrollRow) * rowH;
+                const float bottom = ry + (header ? hdrH : rowH);
+                if (ry >= m_dbGrid.bottom) break;
+                if (!header) m_r.Fill(D2D1::RectF(m_dbGrid.left, ry, m_dbGrid.right, bottom), n % 2 ? theme::Surface : theme::Base);
+                m_r.Line(m_dbGrid.left, bottom, m_dbGrid.right, bottom, header ? theme::BorderHi : theme::Border, header ? 1.0f : 0.6f);
+                float cx = left;
+                for (size_t c = 0; c < widths.size() && cx < right; ++c) {
+                    const D2D1_RECT_F cell = D2D1::RectF(cx + 6.0f * s, ry, std::min(right, cx + widths[c] - 6.0f * s), bottom);
+                    const std::wstring value = header ? set.columns[c].name : c < set.rows[n].size() ? set.rows[n][c].text.value_or(L"") : L"";
+                    if (cell.right > cell.left && !value.empty()) {
+                        m_r.Text(ElideTail(m_r, SanitizeSingleLine(value, 400), cell.right - cell.left, 11.0f * s, header, !header), cell,
+                                 header ? theme::TextHi : c == 0 ? theme::AcHi() : theme::Text, 11.0f * s, Renderer::Align::Left, header, !header);
+                    }
+                    if (!header && !value.empty() && m_ui.DblClicked(D2D1::RectF(cx, ry, std::min(right, cx + widths[c]), bottom))) {
+                        ClipboardSetText(m_hwnd, value);
+                        Toast(TrText(L"Value copied", L"Değer kopyalandı"));
+                    }
+                    cx += widths[c];
+                }
+            }
+        }
+        m_r.PopClip();
+        const std::wstring summary = d.detailsLoaded && index < 2 && index < sets.size()
+            ? std::to_wstring(sets[index].rows.size()) + (index == 0 ? TrText(L" indexes", L" dizin") : TrText(L" foreign keys", L" yabancı anahtar")) : std::wstring{};
+        m_r.Text(summary, D2D1::RectF(a.left + 4.0f * s, m_dbGrid.bottom + 3.0f * s, a.right, a.bottom), theme::TextMuted, 10.5f * s);
+        return;
+    }
+
+    const float hdrH = 28.0f * s;
+    const float rowH = 26.0f * s;
+    const float gutterW = 42.0f * s;
+    const float nameW = std::clamp((m_dbGrid.right - m_dbGrid.left - gutterW) * 0.36f, 120.0f * s, 260.0f * s);
+    const float typeW = std::clamp((m_dbGrid.right - m_dbGrid.left - gutterW) * 0.30f, 100.0f * s, 220.0f * s);
+
+    const D2D1_RECT_F hdr = D2D1::RectF(m_dbGrid.left, top, m_dbGrid.right, top + hdrH);
+    m_r.Fill(hdr, theme::Elevated);
+    m_r.Line(hdr.left, hdr.bottom, hdr.right, hdr.bottom, theme::BorderHi, 1.0f);
+    m_r.Text(L"#", D2D1::RectF(hdr.left, hdr.top, hdr.left + gutterW, hdr.bottom), theme::TextMuted, 10.5f * s, Renderer::Align::Center, true);
+    m_r.Text(TrText(L"Column", L"Sütun"), D2D1::RectF(hdr.left + gutterW + 8.0f * s, hdr.top, hdr.left + gutterW + nameW, hdr.bottom), theme::TextHi, 11.0f * s, Renderer::Align::Left, true);
+    m_r.Text(TrText(L"Type", L"Tür"), D2D1::RectF(hdr.left + gutterW + nameW + 8.0f * s, hdr.top, hdr.left + gutterW + nameW + typeW, hdr.bottom), theme::TextHi, 11.0f * s, Renderer::Align::Left, true);
+    m_r.Text(TrText(L"Attributes", L"Özellikler"), D2D1::RectF(hdr.left + gutterW + nameW + typeW + 8.0f * s, hdr.top, hdr.right - 8.0f * s, hdr.bottom), theme::TextHi, 11.0f * s, Renderer::Align::Left, true);
+
+    const int vis = std::max(1, (int)((m_dbGrid.bottom - hdr.bottom) / rowH));
+    d.scrollRow = std::clamp(d.scrollRow, 0, std::max(0, (int)d.tableColumns.size() - vis));
+    if (m_ui.Hot(m_dbGrid) && m_in.wheel) {
+        d.scrollRow = std::clamp(d.scrollRow - m_in.wheel * 3, 0, std::max(0, (int)d.tableColumns.size() - vis));
+    }
+
+    float ry = hdr.bottom;
+    for (int n = d.scrollRow; n < (int)d.tableColumns.size() && ry < m_dbGrid.bottom; ++n) {
+        const auto& c = d.tableColumns[n];
+        const D2D1_RECT_F rr = D2D1::RectF(m_dbGrid.left, ry, m_dbGrid.right, ry + rowH);
+        m_r.Fill(rr, n % 2 ? theme::Surface : theme::Base);
+        m_r.Line(rr.left, rr.bottom, rr.right, rr.bottom, theme::Border, 0.6f);
+        m_r.Text(std::to_wstring(n + 1), D2D1::RectF(rr.left, ry, rr.left + gutterW, ry + rowH), theme::TextDim, 10.5f * s, Renderer::Align::Center, false, true);
+
+        const D2D1_RECT_F nr = D2D1::RectF(rr.left + gutterW + 8.0f * s, ry, rr.left + gutterW + nameW - 6.0f * s, ry + rowH);
+        m_r.PushClip(nr);
+        m_r.Text(ElideTail(m_r, c.name, std::max(8.0f, nr.right - nr.left), 11.5f * s, c.primaryKey),
+                 nr, c.primaryKey ? theme::AcHi() : theme::TextHi, 11.5f * s, Renderer::Align::Left, c.primaryKey);
+        m_r.PopClip();
+
+        const D2D1_RECT_F tr = D2D1::RectF(rr.left + gutterW + nameW + 8.0f * s, ry, rr.left + gutterW + nameW + typeW - 6.0f * s, ry + rowH);
+        m_r.PushClip(tr);
+        m_r.Text(ElideTail(m_r, c.type, std::max(8.0f, tr.right - tr.left), 11.0f * s, false, true),
+                 tr, theme::TextMuted, 11.0f * s, Renderer::Align::Left, false, true);
+        m_r.PopClip();
+
+        float ax = rr.left + gutterW + nameW + typeW + 8.0f * s;
+        auto drawAttrPill = [&](const std::wstring& txt, uint32_t col) {
+            const float pw = std::ceil(m_r.MeasureText(txt, 9.5f * s, true) + 12.0f * s);
+            if (ax + pw <= rr.right - 6.0f * s) {
+                DrawPillBadge(m_r, D2D1::RectF(ax, ry + 4.0f * s, ax + pw, ry + rowH - 4.0f * s), txt, col, s, true);
+                ax += pw + 5.0f * s;
+            }
+        };
+        if (c.primaryKey) drawAttrPill(L"PK", theme::Ac());
+        drawAttrPill(c.nullable ? L"NULL" : L"NOT NULL", c.nullable ? theme::TextDim : theme::Amber);
+        if (c.generated) drawAttrPill(L"GEN", theme::Violet);
+
+        if (m_ui.DblClicked(rr)) {
+            ClipboardSetText(m_hwnd, c.name);
+            Toast(TrText(L"Column name copied", L"Sütun adı kopyalandı"));
+        }
+        ry += rowH;
+    }
+    m_r.PopClip();
+
+    const std::wstring summary = std::to_wstring(d.tableColumns.size()) + TrText(L" columns", L" sütun");
+    m_r.Text(summary, D2D1::RectF(a.left + 4.0f * s, m_dbGrid.bottom + 3.0f * s, a.right, a.bottom), theme::TextMuted, 10.5f * s);
+}
+
 void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db::Document& d) {
     const float s = m_lay.scale;
     const bool online = !session.busy && session.state == db::State::Connected;
@@ -1821,70 +2159,8 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
     m_r.StrokeRound(m_dbGrid, 6.0f * s, theme::Border, 1.0f);
     m_r.PushClip(m_dbGrid);
 
-    // Table Structure view
     if (d.structure) {
-        const float hdrH = 28.0f * s;
-        const float rowH = 26.0f * s;
-        const float gutterW = 42.0f * s;
-        const float nameW = std::clamp((m_dbGrid.right - m_dbGrid.left - gutterW) * 0.36f, 120.0f * s, 260.0f * s);
-        const float typeW = std::clamp((m_dbGrid.right - m_dbGrid.left - gutterW) * 0.30f, 100.0f * s, 220.0f * s);
-
-        const D2D1_RECT_F hdr = D2D1::RectF(m_dbGrid.left, m_dbGrid.top, m_dbGrid.right, m_dbGrid.top + hdrH);
-        m_r.Fill(hdr, theme::Elevated);
-        m_r.Line(hdr.left, hdr.bottom, hdr.right, hdr.bottom, theme::BorderHi, 1.0f);
-        m_r.Text(L"#", D2D1::RectF(hdr.left, hdr.top, hdr.left + gutterW, hdr.bottom), theme::TextMuted, 10.5f * s, Renderer::Align::Center, true);
-        m_r.Text(TrText(L"Column", L"Sütun"), D2D1::RectF(hdr.left + gutterW + 8.0f * s, hdr.top, hdr.left + gutterW + nameW, hdr.bottom), theme::TextHi, 11.0f * s, Renderer::Align::Left, true);
-        m_r.Text(TrText(L"Type", L"Tür"), D2D1::RectF(hdr.left + gutterW + nameW + 8.0f * s, hdr.top, hdr.left + gutterW + nameW + typeW, hdr.bottom), theme::TextHi, 11.0f * s, Renderer::Align::Left, true);
-        m_r.Text(TrText(L"Attributes", L"Özellikler"), D2D1::RectF(hdr.left + gutterW + nameW + typeW + 8.0f * s, hdr.top, hdr.right - 8.0f * s, hdr.bottom), theme::TextHi, 11.0f * s, Renderer::Align::Left, true);
-
-        const int vis = std::max(1, (int)((m_dbGrid.bottom - hdr.bottom) / rowH));
-        d.scrollRow = std::clamp(d.scrollRow, 0, std::max(0, (int)d.tableColumns.size() - vis));
-        if (m_ui.Hot(m_dbGrid) && m_in.wheel) {
-            d.scrollRow = std::clamp(d.scrollRow - m_in.wheel * 3, 0, std::max(0, (int)d.tableColumns.size() - vis));
-        }
-
-        float ry = hdr.bottom;
-        for (int n = d.scrollRow; n < (int)d.tableColumns.size() && ry < m_dbGrid.bottom; ++n) {
-            const auto& c = d.tableColumns[n];
-            const D2D1_RECT_F rr = D2D1::RectF(m_dbGrid.left, ry, m_dbGrid.right, ry + rowH);
-            m_r.Fill(rr, n % 2 ? theme::Surface : theme::Base);
-            m_r.Line(rr.left, rr.bottom, rr.right, rr.bottom, theme::Border, 0.6f);
-            m_r.Text(std::to_wstring(n + 1), D2D1::RectF(rr.left, ry, rr.left + gutterW, ry + rowH), theme::TextDim, 10.5f * s, Renderer::Align::Center, false, true);
-
-            const D2D1_RECT_F nr = D2D1::RectF(rr.left + gutterW + 8.0f * s, ry, rr.left + gutterW + nameW - 6.0f * s, ry + rowH);
-            m_r.PushClip(nr);
-            m_r.Text(ElideTail(m_r, c.name, std::max(8.0f, nr.right - nr.left), 11.5f * s, c.primaryKey),
-                     nr, c.primaryKey ? theme::AcHi() : theme::TextHi, 11.5f * s, Renderer::Align::Left, c.primaryKey);
-            m_r.PopClip();
-
-            const D2D1_RECT_F tr = D2D1::RectF(rr.left + gutterW + nameW + 8.0f * s, ry, rr.left + gutterW + nameW + typeW - 6.0f * s, ry + rowH);
-            m_r.PushClip(tr);
-            m_r.Text(ElideTail(m_r, c.type, std::max(8.0f, tr.right - tr.left), 11.0f * s, false, true),
-                     tr, theme::TextMuted, 11.0f * s, Renderer::Align::Left, false, true);
-            m_r.PopClip();
-
-            float ax = rr.left + gutterW + nameW + typeW + 8.0f * s;
-            auto drawAttrPill = [&](const std::wstring& txt, uint32_t col) {
-                const float pw = std::ceil(m_r.MeasureText(txt, 9.5f * s, true) + 12.0f * s);
-                if (ax + pw <= rr.right - 6.0f * s) {
-                    DrawPillBadge(m_r, D2D1::RectF(ax, ry + 4.0f * s, ax + pw, ry + rowH - 4.0f * s), txt, col, s, true);
-                    ax += pw + 5.0f * s;
-                }
-            };
-            if (c.primaryKey) drawAttrPill(L"PK", theme::Ac());
-            drawAttrPill(c.nullable ? L"NULL" : L"NOT NULL", c.nullable ? theme::TextDim : theme::Amber);
-            if (c.generated) drawAttrPill(L"GEN", theme::Violet);
-
-            if (m_ui.DblClicked(rr)) {
-                ClipboardSetText(m_hwnd, c.name);
-                Toast(TrText(L"Column name copied", L"Sütun adı kopyalandı"));
-            }
-            ry += rowH;
-        }
-        m_r.PopClip();
-
-        const std::wstring summary = std::to_wstring(d.tableColumns.size()) + TrText(L" columns", L" sütun");
-        m_r.Text(summary, D2D1::RectF(a.left + 4.0f * s, m_dbGrid.bottom + 3.0f * s, a.right, a.bottom), theme::TextMuted, 10.5f * s);
+        DrawDatabaseStructure(a, session, d);
         return;
     }
 
@@ -1988,7 +2264,10 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
     }
 
     // AAA Data Grid Geometry
-    const float gutterW = 44.0f * s;
+    const float gutterW = std::max(44.0f * s, std::ceil(m_r.MeasureText(std::to_wstring(d.offset + (int64_t)set.rows.size()), 10.0f * s, true, true) + 14.0f * s));
+    std::vector<char> numeric;
+    for (size_t c = 0; c < set.columns.size(); ++c)
+        numeric.push_back(db::NumericColumn(d.tableView && c < d.tableColumns.size() ? d.tableColumns[c].type : set.columns[c].type));
     const float headerH = 30.0f * s;
     const float rowH = 26.0f * s;
     const float sbThick = 9.0f * s;
@@ -2114,8 +2393,9 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
                     d.offset = 0;
                     session.LoadTable(d.id);
                 } else if (picked == 2 && d.tableView && c < (int)d.tableColumns.size()) {
-                    d.filterColumn = c;
-                    m_ui.SetFocus(37290);
+                    d.draftColumn = c;
+                    if (db::FilterNeedsValue(d.draftOp)) m_ui.SetFocus(37290);
+                    else ApplyDatabaseFilter(session, d);
                 } else if (picked == 3) {
                     ComputeAutoColWidths(m_r, d, set, s, c);
                 } else if (picked == 4) {
@@ -2226,12 +2506,13 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
                             const float nw = std::min(padR.right - padR.left, std::ceil(m_r.MeasureText(L"NULL", 9.5f * s, true) + 10.0f * s));
                             DrawPillBadge(m_r, D2D1::RectF(padR.left, ry + 5.0f * s, padR.left + nw, ry + rowH - 5.0f * s), L"NULL", theme::TextDim, s, true);
                         } else if (v.binary) {
-                            const float bw = std::min(padR.right - padR.left, std::ceil(m_r.MeasureText(L"[BLOB]", 9.5f * s, true) + 10.0f * s));
-                            DrawPillBadge(m_r, D2D1::RectF(padR.left, ry + 5.0f * s, padR.left + bw, ry + rowH - 5.0f * s), L"[BLOB]", theme::Amber, s, true);
+                            const std::wstring label = v.text->empty() ? L"[BLOB]" : Trunc(*v.text, 32);
+                            const float bw = std::min(padR.right - padR.left, std::ceil(m_r.MeasureText(label, 9.5f * s, true) + 10.0f * s));
+                            DrawPillBadge(m_r, D2D1::RectF(padR.left, ry + 5.0f * s, padR.left + bw, ry + rowH - 5.0f * s), label, theme::Amber, s, true);
                         } else {
                             const std::wstring clean = SanitizeSingleLine(*v.text, 256);
                             const std::wstring fitVal = ElideTail(m_r, clean, std::max(4.0f, padR.right - padR.left), 11.5f * s, false);
-                            m_r.Text(fitVal, padR, theme::Text, 11.5f * s, Renderer::Align::Left);
+                            m_r.Text(fitVal, padR, theme::Text, 11.5f * s, numeric[c] ? Renderer::Align::Right : Renderer::Align::Left);
                         }
                         m_r.PopClip();
                     }
@@ -2270,8 +2551,9 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
                         menu.push_back(TrText(L"Copy Cell", L"Hücreyi Kopyala")); acts.push_back(4);
                         menu.push_back(TrText(L"Copy Row (CSV)", L"Satırı Kopyala (CSV)")); acts.push_back(5);
                         menu.push_back(TrText(L"Copy Row (JSON)", L"Satırı Kopyala (JSON)")); acts.push_back(6);
-                        if (d.tableView && online && c < (int)d.tableColumns.size()) {
-                            menu.push_back(TrText(L"Filter = This Value", L"Bu Değerle Filtrele")); acts.push_back(7);
+                        if (d.tableView && online && c < (int)d.tableColumns.size() && !v.binary && !v.truncated) {
+                            menu.push_back(TrText(L"Only This Value", L"Yalnız Bu Değer")); acts.push_back(7);
+                            menu.push_back(TrText(L"Exclude This Value", L"Bu Değeri Hariç Tut")); acts.push_back(9);
                         }
                         if (canEditTable) {
                             menu.push_back(TrText(L"Delete Row...", L"Satırı Sil...")); acts.push_back(8);
@@ -2311,11 +2593,12 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
                                 break;
                             }
                             case 7:
-                                d.filterColumn = c;
-                                d.filterNull = !v.text.has_value();
-                                d.filter = v.text.value_or(L"");
-                                d.offset = 0;
-                                session.LoadTable(d.id);
+                            case 9:
+                                d.draftColumn = c;
+                                d.draftOp = acts[picked] == 7 ? (v.text ? db::FilterOp::Equals : db::FilterOp::IsNull)
+                                                              : (v.text ? db::FilterOp::NotEquals : db::FilterOp::NotNull);
+                                d.draftFilter = v.text.value_or(L"");
+                                ApplyDatabaseFilter(session, d);
                                 break;
                             case 8:
                                 if (MessageBoxW(m_hwnd, TrText(L"Delete the selected row?", L"Seçilen satır silinsin mi?"),
@@ -2384,22 +2667,55 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
     float frx = a.right;
 
     if (d.tableView) {
-        const bool hasNext = !d.result.sets.empty() && d.result.sets[0].limited && session.Connection().engine != db::Engine::Odbc;
+        const bool paging = session.Connection().engine != db::Engine::Odbc;
+        const bool hasNext = d.result.sets[0].limited && paging;
+        const int size = std::max(1, d.pageSize);
+        const int64_t pages = d.totalRows >= 0 ? std::max<int64_t>(1, (d.totalRows + size - 1) / size) : -1;
         const float navW = 26.0f * s;
-        if (m_ui.Button(37301, D2D1::RectF(frx - navW, fy, frx, fy + fh), L"›", false, false, online && hasNext)) {
-            d.offset += d.pageSize;
+        const auto go = [&](int64_t offset) {
+            d.offset = std::max<int64_t>(0, offset);
+            d.scrollRow = 0;
+            d.selectedRow = -1;
             session.LoadTable(d.id);
-        }
-        frx -= navW + 4.0f * s;
-        const std::wstring pageLbl = TrText(L"Page ", L"Sayfa ") + std::to_wstring(d.offset / std::max(1, d.pageSize) + 1);
+        };
+        const auto nav = [&](int id, const wchar_t* label, bool enabled) {
+            const D2D1_RECT_F r = D2D1::RectF(frx - navW, fy, frx, fy + fh);
+            frx -= navW + 4.0f * s;
+            return m_ui.Button(id, r, label, false, false, online && enabled);
+        };
+        if (nav(37303, L"»", hasNext && pages > 0)) go((pages - 1) * size);
+        if (nav(37301, L"›", hasNext)) go(d.offset + size);
+        const std::wstring pageLbl = TrText(L"Page ", L"Sayfa ") + GroupDigits(d.offset / size + 1) + (pages > 0 ? L" / " + GroupDigits(pages) : L"");
         const float pageW = std::ceil(m_r.MeasureText(pageLbl, 10.5f * s, true) + 10.0f * s);
         m_r.Text(pageLbl, D2D1::RectF(frx - pageW, fy, frx, fy + fh), theme::Text, 10.5f * s, Renderer::Align::Center, true);
         frx -= pageW + 4.0f * s;
-        if (m_ui.Button(37300, D2D1::RectF(frx - navW, fy, frx, fy + fh), L"‹", false, false, online && d.offset > 0)) {
-            d.offset = std::max(0, d.offset - d.pageSize);
-            session.LoadTable(d.id);
+        if (nav(37300, L"‹", d.offset > 0)) go(d.offset - size);
+        if (nav(37304, L"«", d.offset > 0)) go(0);
+        frx -= 4.0f * s;
+
+        const std::wstring sizeLbl = std::to_wstring(size) + TrText(L" / page ▾", L" / sayfa ▾");
+        const float sizeW = MeasureBtnW(m_r, sizeLbl, s, 60.0f, 12.0f);
+        const D2D1_RECT_F sizeR = D2D1::RectF(frx - sizeW, fy, frx, fy + fh);
+        frx -= sizeW + 6.0f * s;
+        if (m_ui.Button(37305, sizeR, sizeLbl, false, false, online)) {
+            const int sizes[] = { 50, 100, 200, 500, 1000 };
+            std::vector<std::wstring> menu;
+            for (const int n : sizes) menu.push_back(std::to_wstring(n));
+            POINT pt{ (LONG)sizeR.left, (LONG)sizeR.bottom };
+            ClientToScreen(m_hwnd, &pt);
+            const int picked = ShowListMenu(pt, menu);
+            if (picked >= 0 && picked < (int)std::size(sizes) && sizes[picked] != size) {
+                d.pageSize = sizes[picked];
+                go(d.offset / d.pageSize * d.pageSize);
+            }
+            return;
         }
-        frx -= navW + 8.0f * s;
+        if (d.totalRows < 0) {
+            const std::wstring countLbl = TrText(L"Count rows", L"Satırları say");
+            const float countW = MeasureBtnW(m_r, countLbl, s, 60.0f, 14.0f);
+            if (m_ui.Button(37306, D2D1::RectF(frx - countW, fy, frx, fy + fh), countLbl, false, false, online)) session.CountRows(d.id);
+            frx -= countW + 6.0f * s;
+        }
     }
 
     const std::wstring fitLbl = TrText(L"Auto-fit", L"Sığdır");
@@ -2410,8 +2726,14 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
     }
     frx -= fitW + 10.0f * s;
 
-    std::wstring summary = std::to_wstring(set.rows.size()) + TrText(L" rows", L" satır") +
-        (set.limited ? TrText(L" (+more)", L" (+devamı)") : L"");
+    std::wstring summary;
+    if (d.tableView && !set.rows.empty()) {
+        summary = GroupDigits(d.offset + 1) + L"–" + GroupDigits(d.offset + (int64_t)set.rows.size()) +
+            (d.totalRows >= 0 ? L" / " + GroupDigits(d.totalRows) : set.limited ? L"+" : L"") + TrText(L" rows", L" satır");
+    } else {
+        summary = GroupDigits((int64_t)set.rows.size()) + TrText(L" rows", L" satır") +
+            (set.limited ? TrText(L" (first rows only)", L" (yalnız ilk satırlar)") : L"");
+    }
     if (set.affected >= 0) summary += L"  ·  " + std::to_wstring(set.affected) + TrText(L" affected", L" etkilendi");
     summary += L"  ·  " + std::to_wstring((int)d.result.milliseconds) + L" ms";
     if (d.selectedRow >= 0 && !set.columns.empty()) {
@@ -2421,17 +2743,15 @@ void MainWindow::DrawDatabaseGrid(const D2D1_RECT_F& a, db::Session& session, db
 
     float flx = a.left + 4.0f * s;
     if (d.tableView && d.filterColumn >= 0 && d.filterColumn < (int)d.tableColumns.size()) {
-        const std::wstring chipTxt = d.tableColumns[d.filterColumn].name + (d.filterNull ? L" IS NULL ×" : (L"=" + Trunc(d.filter, 12) + L" ×"));
+        const std::wstring chipTxt = d.tableColumns[d.filterColumn].name + L" " + FilterOpLabel(d.filterOp) + (db::FilterNeedsValue(d.filterOp) ? L" " + Trunc(d.filter, 12) : L"") + L" ×";
         const float chipW = std::min(190.0f * s, std::ceil(m_r.MeasureText(chipTxt, 10.0f * s, true) + 14.0f * s));
         if (flx + chipW < frx - 90.0f * s) {
             const D2D1_RECT_F chipR = D2D1::RectF(flx, fy + 1.0f * s, flx + chipW, fy + fh - 1.0f * s);
             DrawPillBadge(m_r, chipR, chipTxt, theme::Ac(), s, true);
             if (m_ui.Clicked(chipR) && online) {
-                d.filterColumn = -1;
-                d.filterNull = false;
-                d.filter.clear();
-                d.offset = 0;
-                session.LoadTable(d.id);
+                d.draftColumn = -1;
+                d.draftFilter.clear();
+                ApplyDatabaseFilter(session, d);
             }
             flx += chipW + 10.0f * s;
         }
@@ -2564,8 +2884,8 @@ void MainWindow::DrawDatabaseCellInspector(const D2D1_RECT_F& a, db::Session& se
     }
 
     const float s = m_lay.scale;
-    const float w = std::min(620.0f * s, a.right - a.left - 28.0f * s);
-    const float h = std::min(420.0f * s, a.bottom - a.top - 28.0f * s);
+    const float w = std::min(920.0f * s, a.right - a.left - 28.0f * s);
+    const float h = std::min(640.0f * s, a.bottom - a.top - 28.0f * s);
     const float x = (a.left + a.right - w) * 0.5f;
     const float top = (a.top + a.bottom - h) * 0.5f;
     const D2D1_RECT_F r = D2D1::RectF(x, top, x + w, top + h);
@@ -2579,36 +2899,58 @@ void MainWindow::DrawDatabaseCellInspector(const D2D1_RECT_F& a, db::Session& se
     const D2D1_RECT_F xBtn = D2D1::RectF(right - 24.0f * s, top + 10.0f * s, right, top + 34.0f * s);
     const auto& col = set.columns[d.inspectCol];
     const auto& val = set.rows[d.inspectRow][d.inspectCol];
+    const std::wstring type = d.tableView && d.inspectCol < (int)d.tableColumns.size() ? d.tableColumns[d.inspectCol].type : col.type;
+    const int area = InspectAreaId(d);
 
-    m_r.Text(col.name + (col.type.empty() ? L"" : L"  ·  " + col.type),
+    const std::wstring raw = !val.text ? L"NULL" : val.binary && val.text->empty() ? L"[BLOB]" : *val.text;
+    if (d.inspectSource != raw || d.inspectText.empty()) {
+        d.inspectSource = raw;
+        d.inspectText = val.text && !val.binary && !val.truncated ? db::PrettyJson(raw) : std::wstring{};
+        d.inspectJson = !d.inspectText.empty() && d.inspectText != raw;
+        if (d.inspectText.empty()) d.inspectText = raw;
+        d.inspectRaw = false;
+        m_ui.ForgetArea(area);
+        m_ui.SetFocus(area);
+        m_ui.MoveCaret(0);
+    }
+
+    m_r.Text(ElideTail(m_r, col.name + (type.empty() ? L"" : L"  ·  " + type), xBtn.left - left - 8.0f * s, 13.0f * s, true),
              D2D1::RectF(left, top + 8.0f * s, xBtn.left - 8.0f * s, top + 32.0f * s), theme::TextHi, 13.0f * s, Renderer::Align::Left, true);
     DrawMiniCloseButton(m_r, xBtn, m_ui.Hot(xBtn), s);
-    if (m_ui.Clicked(xBtn)) {
-        d.inspecting = false;
-        return;
-    }
+    bool close = m_ui.Clicked(xBtn);
     m_r.Line(r.left, top + 40.0f * s, r.right, top + 40.0f * s, theme::Border, 1.0f);
 
-    const D2D1_RECT_F bodyR = D2D1::RectF(left, top + 50.0f * s, right, top + h - 54.0f * s);
-    m_r.FillRound(bodyR, 6.0f * s, theme::Sunken);
-    m_r.StrokeRound(bodyR, 6.0f * s, theme::Border, 1.0f);
-    const std::wstring content = !val.text ? L"NULL" : (val.binary ? L"[Binary BLOB]" : *val.text);
-    const D2D1_RECT_F txtR = D2D1::RectF(bodyR.left + 10.0f * s, bodyR.top + 8.0f * s, bodyR.right - 10.0f * s, bodyR.bottom - 8.0f * s);
-    m_r.PushClip(txtR);
-    m_r.Text(content, txtR, val.text ? theme::TextHi : theme::TextDim, 12.0f * s, Renderer::Align::Left, false, true, 1.0f, true);
-    m_r.PopClip();
+    AreaOptions look;
+    look.readOnly = look.wrap = true;
+    auto& shown = d.inspectRaw ? d.inspectSource : d.inspectText;
+    m_ui.TextArea(area, D2D1::RectF(left, top + 50.0f * s, right, top + h - 54.0f * s), shown, val.text ? TrText(L"(empty text)", L"(boş metin)") : L"NULL", true, look);
 
     const float footY = top + h - 42.0f * s;
     const std::wstring cpLbl = TrText(L"Copy Value", L"Değeri Kopyala");
     const float cpW = MeasureBtnW(m_r, cpLbl, s, 96.0f, 18.0f);
     if (m_ui.Button(37960, D2D1::RectF(left, footY, left + cpW, footY + 28.0f * s), cpLbl, true)) {
-        ClipboardSetText(m_hwnd, val.text.value_or(L"NULL"));
+        ClipboardSetText(m_hwnd, raw);
         Toast(TrText(L"Value copied", L"Değer kopyalandı"));
+    }
+    float fx = left + cpW + 8.0f * s;
+    if (d.inspectJson) {
+        const std::wstring jsLbl = d.inspectRaw ? TrText(L"Formatted JSON", L"Biçimli JSON") : TrText(L"Raw text", L"Ham metin");
+        const float jsW = MeasureBtnW(m_r, jsLbl, s, 86.0f, 18.0f);
+        if (m_ui.Button(37962, D2D1::RectF(fx, footY, fx + jsW, footY + 28.0f * s), jsLbl)) d.inspectRaw = !d.inspectRaw;
+        fx += jsW + 8.0f * s;
     }
     const std::wstring clLbl = TrText(L"Close", L"Kapat");
     const float clW = MeasureBtnW(m_r, clLbl, s, 72.0f, 18.0f);
-    if (m_ui.Button(37961, D2D1::RectF(right - clW, footY, right, footY + 28.0f * s), clLbl)) {
+    close |= m_ui.Button(37961, D2D1::RectF(right - clW, footY, right, footY + 28.0f * s), clLbl);
+    const std::wstring note = val.truncated ? TrText(L"Truncated in the grid · export to get the full value", L"Izgarada kısaltıldı · tam değer için dışa aktarın")
+        : val.text && !val.binary ? GroupDigits((int64_t)val.text->size()) + TrText(L" characters", L" karakter") : std::wstring{};
+    if (!note.empty() && right - clW - fx > 40.0f * s) {
+        m_r.Text(ElideTail(m_r, note, right - clW - fx - 8.0f * s, 10.5f * s), D2D1::RectF(fx, footY, right - clW - 8.0f * s, footY + 28.0f * s),
+                 val.truncated ? theme::Amber : theme::TextMuted, 10.5f * s);
+    }
+    if (close) {
         d.inspecting = false;
+        m_ui.SetFocus(0);
     }
     (void)session;
 }
